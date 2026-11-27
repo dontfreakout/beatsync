@@ -24,12 +24,15 @@ use pw::stream::StreamState;
 use pw::types::ObjectType;
 
 use super::capture::connect_capture;
-use super::playback::{NO_LOCAL_OUTPUT, PlaybackStream, connect_playback, local_copy_allowed};
+use super::playback::{
+    NO_LOCAL_OUTPUT, PlaybackStream, connect_playback, default_node_name, local_copy_allowed,
+};
 use super::routing::{
     Session, SinkGlobal, is_monitor_port_of, sink_name, sink_properties, start_error,
 };
 use super::{INIT_TIMEOUT, OWN_APP_NAME, SINK_TIMEOUT, STOP_TIMEOUT};
 use crate::audio::apps::{MetaValue, StreamNode, WirePlumber, check_versions, group_apps};
+use crate::audio::microphone::{MicChoice, SourceNode, choose_microphone};
 use crate::audio::{AppInfo, AudioError, AudioEvent, AudioIo, OutputIo};
 use crate::mixer::Mixer;
 
@@ -37,6 +40,9 @@ pub(super) type Reply<T> = mpsc::Sender<Result<T, AudioError>>;
 
 /// The `default` metadata key (subject 0) of the default output.
 const DEFAULT_SINK_KEY: &str = "default.audio.sink";
+
+/// The `default` metadata key (subject 0) of the default microphone.
+const DEFAULT_SOURCE_KEY: &str = "default.audio.source";
 
 pub(super) enum Command {
     ListApps(Reply<Vec<AppInfo>>),
@@ -78,6 +84,14 @@ pub(super) enum Command {
     #[cfg(test)]
     FakeDefaultSink {
         value: String,
+        reply: Reply<()>,
+    },
+    /// From now on the worker takes `value` as the `default.audio.source` metadata value
+    /// (`None`: no default source).
+    #[cfg(test)]
+    #[allow(dead_code)] // Task 5's microphone tests send it.
+    FakeDefaultSource {
+        value: Option<String>,
         reply: Reply<()>,
     },
     /// Destroys the session's sink through its proxy, with the capture still connected: the
@@ -153,6 +167,8 @@ struct Inbox {
     /// The `default.audio.sink` value of the `default` metadata (`{"name":"…"}`).
     default_sink: Option<String>,
     default_sink_changed: bool,
+    /// The `default.audio.source` value of the `default` metadata (`{"name":"…"}`).
+    default_source: Option<String>,
     /// A `target.object` entry changed.
     targets_changed: bool,
 }
@@ -318,6 +334,7 @@ fn is_relevant(global: &GlobalObject<&DictRef>) -> bool {
     };
     match global.type_ {
         ObjectType::Node => true,
+        ObjectType::Device => true,
         ObjectType::Port => props.get("port.monitor") == Some("true"),
         ObjectType::Metadata => props.get("metadata.name") == Some("default"),
         ObjectType::Client => props.get("application.name") == Some("WirePlumber"),
@@ -362,6 +379,10 @@ struct Worker {
     lost: Option<String>,
     quit: bool,
     sinks_created: u32,
+    /// `device.api` of the Device globals, by registry id.
+    device_apis: BTreeMap<u32, String>,
+    /// `Audio/Source` and `Audio/Source/Virtual` nodes by registry id, with their `device.id`.
+    source_nodes: BTreeMap<u32, (SourceNode, Option<u32>)>,
     /// Capture and playback streams created, for their ids.
     media_created: u64,
     /// Sinks of [`Command::CreateSink`]; dropping a proxy destroys its sink.
@@ -370,6 +391,10 @@ struct Worker {
     /// The `default.audio.sink` value of [`Command::FakeDefaultSink`].
     #[cfg(test)]
     fake_default_sink: Option<String>,
+    /// The `default.audio.source` value of [`Command::FakeDefaultSource`]; the outer `Some`
+    /// means a fake is set.
+    #[cfg(test)]
+    fake_default_source: Option<Option<String>>,
 }
 
 impl Worker {
@@ -398,6 +423,10 @@ impl Worker {
             quit: false,
             sinks_created: 0,
             media_created: 0,
+            device_apis: BTreeMap::new(),
+            source_nodes: BTreeMap::new(),
+            #[cfg(test)]
+            fake_default_source: None,
             #[cfg(test)]
             test_sinks: Vec::new(),
             #[cfg(test)]
@@ -531,7 +560,31 @@ impl Worker {
         let props: &DictRef = props.as_ref();
         match global.type_ {
             ObjectType::Node if is_stream(props) => self.bind_stream(global, props, now),
+            ObjectType::Device => {
+                if let Some(api) = props.get("device.api") {
+                    self.device_apis.insert(global.id, api.to_string());
+                }
+            }
             ObjectType::Node => {
+                if matches!(
+                    props.get("media.class"),
+                    Some("Audio/Source" | "Audio/Source/Virtual")
+                ) && let Some(node_name) = props.get("node.name")
+                {
+                    self.source_nodes.insert(
+                        global.id,
+                        (
+                            SourceNode {
+                                node_name: node_name.to_string(),
+                                device_api: None,
+                                priority_session: props
+                                    .get("priority.session")
+                                    .and_then(|p| p.parse().ok()),
+                            },
+                            props.get("device.id").and_then(|d| d.parse().ok()),
+                        ),
+                    );
+                }
                 if let Some(session) = &mut self.session
                     && props.get("node.name") == Some(session.sink_name.as_str())
                     && let Some(serial) = props.get("object.serial")
@@ -612,6 +665,9 @@ impl Worker {
                 move |subject, key, type_, value| {
                     let mut inbox = inbox.borrow_mut();
                     let inbox = &mut *inbox;
+                    if subject == 0 && matches!(key, Some(DEFAULT_SOURCE_KEY) | None) {
+                        inbox.default_source = value.filter(|_| key.is_some()).map(str::to_string);
+                    }
                     if subject == 0 && matches!(key, Some(DEFAULT_SINK_KEY) | None) {
                         inbox.default_sink = value.filter(|_| key.is_some()).map(str::to_string);
                         inbox.default_sink_changed = true;
@@ -624,6 +680,7 @@ impl Worker {
                             targets.clear();
                             node_targets.clear();
                             inbox.default_sink = None;
+                            inbox.default_source = None;
                             inbox.default_sink_changed = true;
                             inbox.targets_changed = true;
                         }
@@ -661,6 +718,7 @@ impl Worker {
             inbox.targets.clear();
             inbox.node_targets.clear();
             inbox.default_sink = None;
+            inbox.default_source = None;
         }
         self.metadata = Some(DefaultMetadata {
             id: global.id,
@@ -706,6 +764,8 @@ impl Worker {
             }
         }
         self.wireplumber.remove(&id);
+        self.device_apis.remove(&id);
+        self.source_nodes.remove(&id);
         if self.metadata.as_ref().is_some_and(|m| m.id == id) {
             self.metadata = None;
             let mut inbox = self.inbox.borrow_mut();
@@ -821,6 +881,11 @@ impl Worker {
                 Command::FakeDefaultSink { value, reply } => {
                     self.fake_default_sink = Some(value);
                     self.guard_local_output();
+                    let _ = reply.send(Ok(()));
+                }
+                #[cfg(test)]
+                Command::FakeDefaultSource { value, reply } => {
+                    self.fake_default_source = Some(value);
                     let _ = reply.send(Ok(()));
                 }
                 #[cfg(test)]
@@ -972,6 +1037,30 @@ impl Worker {
             Ok(stream) => session.capture = Some(stream),
             Err(e) => session.fail(&format!("Cannot capture the Beatsync sink: {e}")),
         }
+    }
+
+    /// The microphone to record: the default source unless it is Bluetooth (see
+    /// [`choose_microphone`]). Joins each source node with the `device.api` of its device.
+    // Task 5 calls it.
+    #[allow(dead_code)]
+    fn microphone_choice(&self) -> MicChoice {
+        let sources: Vec<SourceNode> = self
+            .source_nodes
+            .values()
+            .map(|(node, device_id)| SourceNode {
+                device_api: device_id.and_then(|id| self.device_apis.get(&id).cloned()),
+                ..node.clone()
+            })
+            .collect();
+        let inbox = self.inbox.borrow();
+        #[cfg(test)]
+        let default = self
+            .fake_default_source
+            .as_ref()
+            .unwrap_or(&inbox.default_source);
+        #[cfg(not(test))]
+        let default = &inbox.default_source;
+        choose_microphone(default.as_deref().map(default_node_name), &sources)
     }
 
     /// Whether the default output is not one of this process's sinks.

@@ -1,0 +1,158 @@
+//! Choice of the microphone for the delay measurement. Pure logic, no PipeWire types.
+//!
+//! The measurement must not record the Bluetooth speaker's own microphone: that switches
+//! the speaker to the call profile.
+
+/// The `device.api` of Bluetooth devices.
+const BLUETOOTH_API: &str = "bluez5";
+
+/// The `node.name` prefix of this app's own nodes.
+const OWN_PREFIX: &str = "beatsync-";
+
+/// One source node as the registry shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceNode {
+    pub node_name: String,
+    /// `device.api` of the node's device; `None` when the node has no device.
+    pub device_api: Option<String>,
+    pub priority_session: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicChoice {
+    /// The `node.name` to capture.
+    Use(String),
+    /// No source that is not Bluetooth and not our own.
+    NoUsableMicrophone,
+}
+
+fn usable(source: &SourceNode) -> bool {
+    source.device_api.as_deref() != Some(BLUETOOTH_API) && !source.node_name.starts_with(OWN_PREFIX)
+}
+
+/// The default source if it is usable; else the usable source with the highest
+/// `priority.session` (none counts as lowest; ties by `node.name` ascending).
+/// `default_source` is a `node.name`.
+pub fn choose_microphone(default_source: Option<&str>, sources: &[SourceNode]) -> MicChoice {
+    if let Some(default) = default_source
+        && let Some(source) = sources.iter().find(|s| s.node_name == default)
+        && usable(source)
+    {
+        return MicChoice::Use(source.node_name.clone());
+    }
+    sources
+        .iter()
+        .filter(|s| usable(s))
+        .min_by(|a, b| {
+            b.priority_session
+                .cmp(&a.priority_session)
+                .then_with(|| a.node_name.cmp(&b.node_name))
+        })
+        .map_or(MicChoice::NoUsableMicrophone, |s| {
+            MicChoice::Use(s.node_name.clone())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(name: &str, api: Option<&str>, priority: Option<i64>) -> SourceNode {
+        SourceNode {
+            node_name: name.to_string(),
+            device_api: api.map(str::to_string),
+            priority_session: priority,
+        }
+    }
+
+    fn use_node(name: &str) -> MicChoice {
+        MicChoice::Use(name.to_string())
+    }
+
+    #[test]
+    fn default_alsa_source_is_used() {
+        let sources = [
+            source("alsa_input.a", Some("alsa"), Some(100)),
+            source("alsa_input.b", Some("alsa"), Some(2000)),
+        ];
+        assert_eq!(
+            choose_microphone(Some("alsa_input.a"), &sources),
+            use_node("alsa_input.a")
+        );
+    }
+
+    #[test]
+    fn bluetooth_default_falls_back_to_highest_priority_then_name() {
+        let sources = [
+            source("bluez_input.x", Some("bluez5"), Some(5000)),
+            source("alsa_input.b", Some("alsa"), Some(2000)),
+            source("alsa_input.a", Some("alsa"), Some(2000)),
+            source("alsa_input.c", Some("alsa"), Some(100)),
+            source("virtual", None, None),
+        ];
+        assert_eq!(
+            choose_microphone(Some("bluez_input.x"), &sources),
+            use_node("alsa_input.a")
+        );
+    }
+
+    #[test]
+    fn missing_priority_counts_as_lowest() {
+        let sources = [source("a", None, None), source("b", Some("alsa"), Some(1))];
+        assert_eq!(choose_microphone(None, &sources), use_node("b"));
+    }
+
+    #[test]
+    fn only_bluetooth_or_no_sources_is_no_usable_microphone() {
+        let sources = [source("bluez_input.x", Some("bluez5"), Some(1))];
+        assert_eq!(
+            choose_microphone(Some("bluez_input.x"), &sources),
+            MicChoice::NoUsableMicrophone
+        );
+        assert_eq!(
+            choose_microphone(Some("x"), &[]),
+            MicChoice::NoUsableMicrophone
+        );
+    }
+
+    #[test]
+    fn default_missing_from_the_list_uses_the_fallback_rule() {
+        let sources = [
+            source("alsa_input.a", Some("alsa"), Some(1)),
+            source("alsa_input.b", Some("alsa"), Some(2)),
+        ];
+        assert_eq!(
+            choose_microphone(Some("gone"), &sources),
+            use_node("alsa_input.b")
+        );
+    }
+
+    #[test]
+    fn own_nodes_are_never_chosen() {
+        let sources = [
+            source("beatsync-sink.monitor", None, Some(9999)),
+            source("alsa_input.a", Some("alsa"), Some(1)),
+        ];
+        assert_eq!(
+            choose_microphone(Some("beatsync-sink.monitor"), &sources),
+            use_node("alsa_input.a")
+        );
+        let only_own = [source("beatsync-mic", None, Some(1))];
+        assert_eq!(
+            choose_microphone(None, &only_own),
+            MicChoice::NoUsableMicrophone
+        );
+    }
+
+    #[test]
+    fn bluetooth_is_decided_by_device_api_only() {
+        let sources = [
+            source("alsa_input.x", Some("bluez5"), Some(9000)),
+            source("bluez_input.looks_bluetooth", Some("alsa"), Some(1)),
+        ];
+        assert_eq!(
+            choose_microphone(Some("alsa_input.x"), &sources),
+            use_node("bluez_input.looks_bluetooth")
+        );
+    }
+}

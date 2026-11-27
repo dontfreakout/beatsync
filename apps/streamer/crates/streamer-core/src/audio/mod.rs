@@ -13,6 +13,7 @@ use crate::dsp::{LOW_PASS_MAX_HZ, Metronome};
 use crate::playout::PcmBlock;
 
 pub mod apps;
+pub mod microphone;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 
