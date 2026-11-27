@@ -3,6 +3,8 @@
 import type { WSRequestType } from "@beatsync/shared";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+import type { MeasureOutcome, MeasureProgress } from "@/lib/measure";
+
 export interface Settings {
   serverUrl: string;
   /** The web client's address; empty means "derive it from `serverUrl`". */
@@ -63,6 +65,21 @@ export const setShuffle = (on: boolean) => invoke<void>("set_shuffle", { on });
 
 /** Saves the nudge, applies it at once and returns the saved settings. */
 export const setNudge = (nudgeMs: number) => invoke<Settings>("set_nudge", { nudgeMs });
+
+export interface MeasureReply {
+  outcome: MeasureOutcome;
+  /** The saved settings after a `done` outcome. */
+  settings: Settings | null;
+}
+
+/** Measures the speaker delay and sets the nudge. Rejects with the backend error (e.g. not in a room). */
+export function measureDelay(onProgress: (progress: MeasureProgress) => void): Promise<MeasureReply> {
+  const channel = new Channel<MeasureProgress>(onProgress);
+  return invoke<MeasureReply>("measure_delay", { onProgress: channel });
+}
+
+/** Cancels the running measurement; `measureDelay` then resolves with `cancelled`. */
+export const cancelMeasureDelay = () => invoke<void>("cancel_measure_delay");
 
 /** Sends a room action; rejects while disconnected or for a type the core sends itself. */
 export const sendAction = (action: WSRequestType) => invoke<void>("send_action", { action });

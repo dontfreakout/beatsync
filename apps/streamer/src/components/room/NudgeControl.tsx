@@ -8,6 +8,7 @@ import { DEFAULT_NUDGE_STEP, type NudgeStep, nextNudgeStep, nudgeLabel } from "@
 import { cn } from "@/lib/utils";
 import { useSessionStore } from "@/store/session";
 
+import { MeasureDelayButton } from "./MeasureDelayButton";
 import { MetronomeButton } from "./MetronomeButton";
 
 export function NudgeControl() {
@@ -58,6 +59,7 @@ export function NudgeControl() {
           {step}
         </button>
       </div>
+      <MeasureDelayButton />
       <MetronomeButton />
     </motion.div>
   );

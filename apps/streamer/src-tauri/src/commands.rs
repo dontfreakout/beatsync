@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 use streamer_core::audio::{AppInfo, AudioBackend};
 use streamer_core::config::{self, Settings};
 use streamer_core::connection::{JoinKind, build_ws_url};
+use streamer_core::delay::measure::{MeasureOutcome, MeasureProgress};
 use streamer_core::engine::{Phase, Status};
 use streamer_core::http;
 use streamer_core::runtime::StreamerHandle;
@@ -264,14 +265,65 @@ pub async fn set_nudge(state: State<'_, AppState>, nudge_ms: f64) -> CommandResu
         return Err("The nudge must be a finite number".to_string());
     }
     let mut session = state.session.lock().await;
+    apply_nudge(&state, &mut session, nudge_ms)
+}
+
+/// Sets, saves and applies a finite nudge. The caller holds the session lock.
+fn apply_nudge(state: &AppState, session: &mut Session, nudge_ms: f64) -> CommandResult<Settings> {
     session.settings.nudge_ms = nudge_ms;
     let saved = config::save(&session.settings);
     match &session.handle {
         Some(handle) => handle.set_nudge(nudge_ms),
-        None => state.show_saved_nudge(&session),
+        None => state.show_saved_nudge(session),
     }
     saved.map_err(save_error)?;
     Ok(session.settings.clone())
+}
+
+/// The answer of [`measure_delay`]: `settings` are the saved settings after a `Done`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasureReply {
+    outcome: MeasureOutcome,
+    settings: Option<Settings>,
+}
+
+/// Measures the speaker delay and, when it succeeds, replaces the nudge with it. The session is
+/// locked only to start the measurement and to save the nudge, never while it runs.
+#[tauri::command]
+pub async fn measure_delay(
+    state: State<'_, AppState>,
+    on_progress: Channel<MeasureProgress>,
+) -> CommandResult<MeasureReply> {
+    let measuring = {
+        let session = state.session.lock().await;
+        let Some(handle) = &session.handle else {
+            return Err("Join a room first".into());
+        };
+        // A progress callback must never panic: it would skip the measurement's cleanup.
+        handle.measure_delay(move |p| {
+            let _ = on_progress.send(p);
+        })
+    };
+    let outcome = measuring.await;
+    let settings = match &outcome {
+        MeasureOutcome::Done { nudge_ms, .. } => {
+            let mut session = state.session.lock().await;
+            Some(apply_nudge(&state, &mut session, *nudge_ms)?)
+        }
+        MeasureOutcome::Failed { .. } => None,
+    };
+    Ok(MeasureReply { outcome, settings })
+}
+
+/// Cancels the running measurement; it answers `cancelled`. Does nothing when none runs.
+#[tauri::command]
+pub async fn cancel_measure_delay(state: State<'_, AppState>) -> CommandResult<()> {
+    let session = state.session.lock().await;
+    if let Some(handle) = &session.handle {
+        handle.cancel_measure_delay();
+    }
+    Ok(())
 }
 
 /// Turns the core's shuffle on or off. The state shows in the status.
