@@ -1,6 +1,8 @@
 //! The round detector: finds when each sweep of a round arrived in the microphone
-//! recording. Port of `apps/client/src/lib/delayMeasurement/detect.ts`; the only
-//! difference is ruling R4 (a fine window that reaches past the recording is not found).
+//! recording. Port of `apps/client/src/lib/delayMeasurement/detect.ts` (both apply ruling
+//! R4: a fine window that reaches past the recording is not found). The only differences:
+//! the lower end of the delay range is [`MIN_DELAY_MS`] (−20 ms; the web passes 0), and the
+//! rate is a fixed 48 kHz.
 
 use super::correlate::correlate;
 use super::params::{

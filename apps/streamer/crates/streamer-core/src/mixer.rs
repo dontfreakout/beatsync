@@ -195,7 +195,9 @@ fn frames_until(stop_ms: f64, at: f64) -> f64 {
 }
 
 /// The real-time render of the output: the two slots, the low-pass, the metronome kick and
-/// the gain, with targets read from [`PlayoutShared`] on every call.
+/// the gain, then the room mute (its own ramp over the slots and the kick) and the delay
+/// measurement's sweeps (after the gain and the mute), with targets read from
+/// [`PlayoutShared`] on every call.
 pub struct Mixer {
     slots: [SlotState; 2],
     /// `None` for the CLI's output, which plays its local copy unfiltered.

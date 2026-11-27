@@ -73,7 +73,7 @@ pub(super) enum Command {
         reply: Reply<String>,
     },
     CloseMicrophone(Reply<()>),
-    /// Stops routing if started, closes the output, then ends the thread.
+    /// Stops routing if started, closes the output and the microphone, then ends the thread.
     Quit,
     /// Writes a `target.object` entry for `subject` (tests provoke a refused write).
     #[cfg(test)]
@@ -113,8 +113,8 @@ pub(super) enum Command {
 /// A command and when its caller stops waiting for the answer.
 pub(super) struct Request {
     pub command: Command,
-    /// After this a `Start`, `UpdateApps`, `OpenOutput` or `ListApps` is dropped unrun, so
-    /// nothing happens that no caller hears about. `Stop`, `CloseOutput`,
+    /// After this a `Start`, `UpdateApps`, `OpenOutput`, `OpenMicrophone` or `ListApps` is
+    /// dropped unrun, so nothing happens that no caller hears about. `Stop`, `CloseOutput`,
     /// `CloseMicrophone` and `Quit` only undo, so they always run.
     pub expires: Option<Instant>,
 }

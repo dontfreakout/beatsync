@@ -1473,7 +1473,7 @@ mod tests {
 
     /// Starts `pw-loopback` with `-l 20 -d <delay_s>`: it captures the monitor of `sink` and
     /// plays it `delay_s` seconds later as the virtual source `name` (an `Audio/Source` node).
-    /// `-l` fixes the quantum, so runs with different delays compare. Returns once the source
+    /// `-l` requests a latency, so runs with different delays compare. Returns once the source
     /// is in the registry and the loopback's capture side (`input.<name>`) reads the monitor
     /// of `sink` and nothing else.
     fn delayed_source(sink: &str, name: &str, delay_s: &str) -> ChildGuard {
