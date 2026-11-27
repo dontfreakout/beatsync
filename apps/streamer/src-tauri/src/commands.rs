@@ -300,7 +300,7 @@ pub async fn measure_delay(
         let Some(handle) = &session.handle else {
             return Err("Join a room first".into());
         };
-        // A progress callback must never panic: it would skip the measurement's cleanup.
+        // A progress callback must never panic: the measurement would end as cancelled.
         handle.measure_delay(move |p| {
             let _ = on_progress.send(p);
         })

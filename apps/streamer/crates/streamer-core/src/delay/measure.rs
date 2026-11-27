@@ -126,7 +126,7 @@ impl<M: Microphone> Measurements<M> {
                 None => MeasureError::Busy,
                 Some(ended) => match ended.await {
                     Ok(outcome) => return outcome,
-                    // The task was dropped: the runtime shuts down.
+                    // The task panicked, or was dropped because the runtime shuts down.
                     Err(_) => MeasureError::Cancelled,
                 },
             };
@@ -170,18 +170,25 @@ impl<M: Microphone> Measurements<M> {
         Some(cancelled)
     }
 
-    /// Measures, then always cleans up. Dropping `cancel` afterwards frees the slot.
+    /// Measures, then always cleans up. Dropping `cancel` afterwards frees the slot. A task
+    /// that panics or is dropped before that is cleaned up by [`CleanUpOnDrop`].
     async fn run(
-        &self,
-        mut cancel: watch::Receiver<bool>,
+        self: &Arc<Self>,
+        cancel: watch::Receiver<bool>,
         on_progress: &(impl Fn(MeasureProgress) + Sync),
     ) -> MeasureOutcome {
-        let outcome = match self.measure(&mut cancel, on_progress).await {
+        let mut guard = CleanUpOnDrop {
+            measurements: self.clone(),
+            cancel,
+            armed: true,
+        };
+        let outcome = match self.measure(&mut guard.cancel, on_progress).await {
             Ok(outcome) => outcome,
             Err(error) => MeasureOutcome::Failed { error },
         };
         self.clean_up().await;
-        drop(cancel);
+        guard.armed = false;
+        drop(guard);
         outcome
     }
 
@@ -357,6 +364,44 @@ impl<M: Microphone> Measurements<M> {
         if let Err(e) = self.mic.close().await {
             eprintln!("streamer: closing the microphone failed: {e}");
         }
+    }
+}
+
+/// Cleans up a measurement whose task ends before [`Measurements::clean_up`] has run: it
+/// panicked, or the runtime dropped it. Unmutes the room and tries to clear the sweeps at
+/// once, and closes the microphone in a new task. That task keeps a cancel receiver, so the
+/// slot stays taken until the microphone is closed.
+struct CleanUpOnDrop<M: Microphone> {
+    measurements: Arc<Measurements<M>>,
+    cancel: watch::Receiver<bool>,
+    /// False once the cleanup has run.
+    armed: bool,
+}
+
+impl<M: Microphone> Drop for CleanUpOnDrop<M> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // No log and no wait here: this can run while a panic unwinds.
+        let this = self.measurements.clone();
+        this.shared.room_muted.store(false, Ordering::Relaxed);
+        let cleared = this
+            .sweep_tx
+            .try_lock()
+            .is_ok_and(|mut tx| tx.push(None).is_ok());
+        let cancel = self.cancel.clone();
+        // A runtime that shuts down drops this task unrun.
+        this.runtime.clone().spawn(async move {
+            eprintln!("streamer: the delay measurement ended without its cleanup");
+            if !cleared && !push_schedule(&this.sweep_tx, None).await {
+                eprintln!("streamer: the sweep schedule could not be cleared");
+            }
+            if let Err(e) = this.mic.close().await {
+                eprintln!("streamer: closing the microphone failed: {e}");
+            }
+            drop(cancel);
+        });
     }
 }
 
@@ -834,6 +879,37 @@ mod tests {
             ["open_output", "open_microphone", "close_microphone"]
         );
         assert!(!muted(&shared));
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_measurement_still_cleans_up() {
+        // The progress callback panics at the start of round 1, with the room muted, the
+        // sweeps scheduled and the microphone open: all three are undone all the same.
+        let (handle, backend, _cache) = joined("measure-panic").await;
+        let (mut mixer, shared) = take_mixer(&backend);
+        let measuring = handle.measure_delay(|_| panic!("a progress callback that panics"));
+        let mut mic = opened_mic(&backend).await;
+        deliver_a_chunk(&mut mic);
+        let result = outcome(measuring).await;
+        assert_eq!(failed(&result), Some(MeasureError::Cancelled), "{result:?}");
+        wait_until("the microphone closes", || {
+            backend.calls().contains(&"close_microphone")
+        })
+        .await;
+        assert_eq!(
+            backend.calls(),
+            ["open_output", "open_microphone", "close_microphone"]
+        );
+        assert!(!muted(&shared), "the room is unmuted");
+        let now_ms = shared.mono_to_server_ms(mono_ns());
+        peak_from(&mut mixer, now_ms, 0.05);
+        let peak = peak_from(&mut mixer, now_ms + 100.0, 4.5);
+        assert!(peak < 1e-6, "no sweep plays after the panic: peak {peak}");
+        // The next measurement may start.
+        backend.fail_mic.store(true, Ordering::Relaxed);
+        let next = outcome(handle.measure_delay(|_| {})).await;
+        assert_eq!(failed(&next), Some(MeasureError::NoMicrophone));
         handle.shutdown().await;
     }
 
