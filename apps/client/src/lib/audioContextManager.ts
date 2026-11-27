@@ -12,6 +12,9 @@ export function isAudioContextPaused(state: AudioContextState | string | undefin
 // MP3 data URLs with NotSupportedError.
 const SILENCE_DATA_URL = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA==";
 
+/** Ramp time of the room mute, long enough to avoid a click. */
+const ROOM_MUTE_RAMP_SEC = 0.02;
+
 /**
  * Singleton AudioContext Manager
  *
@@ -23,6 +26,7 @@ class AudioContextManager {
   private static instance: AudioContextManager | null = null;
   private audioContext: AudioContext | null = null;
   private masterGainNode: GainNode | null = null;
+  private roomMuteGainNode: GainNode | null = null;
   private lowPassFilterNode: BiquadFilterNode | null = null;
   private stateChangeCallback: ((state: AudioContextState) => void) | null = null;
   private wakeLock: WakeLockSentinel | null = null;
@@ -75,11 +79,18 @@ class AudioContextManager {
    */
   getMasterGain(): GainNode {
     if (!this.masterGainNode) {
-      const ctx = this.getContext();
-      this.masterGainNode = ctx.createGain();
-      this.masterGainNode.connect(ctx.destination);
+      // Ensure context and nodes are initialized (setupMasterGain builds the whole chain)
+      this.getContext();
     }
-    return this.masterGainNode;
+    return this.masterGainNode!;
+  }
+
+  /**
+   * Get the context destination. Sounds connected here skip the low-pass filter,
+   * the master gain and the room mute (the delay measurement sweeps).
+   */
+  getDestination(): AudioNode {
+    return this.getContext().destination;
   }
 
   /**
@@ -255,12 +266,12 @@ class AudioContextManager {
   }
 
   /**
-   * Setup the audio graph: lowPassFilter → masterGain → destination
+   * Setup the audio graph: lowPassFilter → masterGain → roomMuteGain → destination
    */
   private setupMasterGain(): void {
     if (!this.audioContext) return;
 
-    // Chain: source → lowPassFilter → masterGain → destination
+    // Chain: source → lowPassFilter → masterGain → roomMuteGain → destination
     this.lowPassFilterNode = this.audioContext.createBiquadFilter();
     this.lowPassFilterNode.type = "lowpass";
     this.lowPassFilterNode.frequency.value = LOW_PASS_CONSTANTS.MAX_FREQ; // Bypassed by default
@@ -269,8 +280,13 @@ class AudioContextManager {
     this.masterGainNode = this.audioContext.createGain();
     this.masterGainNode.gain.value = 1.0;
 
+    // Separate from the master gain (the room volume): the delay measurement mutes the room audio here
+    this.roomMuteGainNode = this.audioContext.createGain();
+    this.roomMuteGainNode.gain.value = 1.0;
+
     this.lowPassFilterNode.connect(this.masterGainNode);
-    this.masterGainNode.connect(this.audioContext.destination);
+    this.masterGainNode.connect(this.roomMuteGainNode);
+    this.roomMuteGainNode.connect(this.audioContext.destination);
 
     // Bluetooth keepalive: prevents A2DP buffer from resettling between pause/play
     // cycles. Uses inaudibly quiet signal (-80dB) instead of gain=0, because browsers
@@ -286,7 +302,7 @@ class AudioContextManager {
 
   /**
    * Get the input node that audio sources should connect to.
-   * This is the entry point of the effect chain (currently: lowPassFilter → masterGain → destination).
+   * This is the entry point of the effect chain (currently: lowPassFilter → masterGain → roomMuteGain → destination).
    */
   getInputNode(): AudioNode {
     if (!this.lowPassFilterNode) {
@@ -331,6 +347,20 @@ class AudioContextManager {
     } else {
       this.masterGainNode.gain.value = clampedValue;
     }
+  }
+
+  /**
+   * Mute or unmute the room audio (everything that goes through the master gain)
+   * with a short ramp. The room volume (master gain) does not change.
+   */
+  setRoomMuted(muted: boolean): void {
+    if (!this.roomMuteGainNode || !this.audioContext) return;
+
+    const now = this.audioContext.currentTime;
+    const gain = this.roomMuteGainNode.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(muted ? 0 : 1, now + ROOM_MUTE_RAMP_SEC);
   }
 
   /**
