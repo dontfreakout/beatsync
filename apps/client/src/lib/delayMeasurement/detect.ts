@@ -81,6 +81,8 @@ function arrivalIndex(
   noiseHalf: number
 ): number | null {
   const lagStart = center - noiseHalf;
+  // A window that reaches outside the recording would correlate with zero padding: not found.
+  if (lagStart < 0 || center + noiseHalf + sweep.length > recording.length) return null;
   const lagCount = 2 * noiseHalf + 1;
   const inPhase = correlate(recording, sweep, lagStart, lagCount);
   const inQuadrature = correlate(recording, quadrature, lagStart, lagCount);

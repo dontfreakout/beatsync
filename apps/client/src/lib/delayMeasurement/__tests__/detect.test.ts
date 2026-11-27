@@ -130,4 +130,53 @@ describe("detectRound", () => {
     }
     expect(okCount).toBeGreaterThanOrEqual(15);
   });
+
+  it("accepts 7 of 8 sweeps when the recording ends 3 ms after the last arrival", () => {
+    const round = layout(NEAR_ULTRASONIC);
+    const delayMs = 150;
+    const full = renderRound({
+      ...round,
+      delayMs,
+      noiseRms: 0.1 * NEAR_ULTRASONIC.level,
+    });
+    const arrival = round.playFrames[7]! - round.recordingStartFrame + (delayMs * round.sampleRate) / 1000;
+    const cut = Math.round(arrival + (3 * round.sampleRate) / 1000);
+    expect(cut).toBeLessThan(full.length);
+    const result = detectRound({
+      recording: full.subarray(0, cut),
+      recordingStartFrame: round.recordingStartFrame,
+      sampleRate: round.sampleRate,
+      band: round.band,
+      playFrames: round.playFrames,
+      minDelayMs: MIN_DELAY_MS,
+      maxDelayMs: MAX_DELAY_MS,
+    });
+    if (!result.ok) throw new Error(`rejected: ${JSON.stringify(result)}`);
+    expect(result.found).toBe(7);
+    expect(result.delaysMs.length).toBe(7);
+    expect(Math.abs(result.delayMs - delayMs)).toBeLessThan(0.1);
+  });
+
+  it("locates fractional delays within 10 us (the envelope, not a carrier lobe)", () => {
+    const round = layout(NEAR_ULTRASONIC);
+    for (let k = 0; k < 12; k++) {
+      const delayMs = 100 + k * 0.37;
+      const result = run(round, delayMs);
+      if (!result.ok) throw new Error(`rejected at ${delayMs}: ${JSON.stringify(result)}`);
+      for (const value of result.delaysMs) expect(Math.abs(value - delayMs)).toBeLessThan(0.01);
+    }
+  });
+
+  it("never reports a wrong value for an audible round with loud in-band tones", () => {
+    const round = layout(AUDIBLE);
+    const random = mulberry32(99);
+    const hzs = Array.from({ length: 12 }, () => 100 + random() * 7900);
+    const delayMs = 210;
+    for (const factor of [1, 3, 10, 30]) {
+      const extra: ExtraSignal[] = hzs.map((hz) => ({ kind: "sine", hz, amplitude: factor * AUDIBLE.level }));
+      const result = run(round, delayMs, { extra });
+      if (factor === 1) expectDelay(result, delayMs, 0.1);
+      else if (result.ok) expect(Math.abs(result.delayMs - delayMs)).toBeLessThan(0.1);
+    }
+  });
 });
