@@ -1611,12 +1611,13 @@ mod tests {
 
     /// The delay measurement against a known delay. The output plays the sweeps into a test
     /// sink, `pw-loopback` plays the sink's monitor 50 ms and then 250 ms later as a virtual
-    /// source, and the microphone records that source. The loopback can add buffering of its
-    /// own, so the two delays are compared: they differ by 200 ms. The printed absolute
-    /// values check the microphone's stamp rule ([`microphone::source_buffer_starts`]): a
-    /// rule that is one cycle wrong shifts both by one quantum (20 ms at `-l 20`). Measured
-    /// on PipeWire 1.0.5 and 1.6.11: the loopback reports no latency, and each value is the
-    /// `-d` value within 0.01 ms.
+    /// source, and the microphone records that source. The two delays differ by 200 ms.
+    /// pw-loopback makes the total path delay equal to `-d` (it subtracts the latencies it
+    /// knows), so each delay must also be its `-d` value within 5 ms: this absolute check
+    /// enforces the microphone's stamp rule ([`microphone::source_buffer_starts`]), because a
+    /// rule that is one cycle wrong moves both delays by one quantum (20 ms at `-l 20`), which
+    /// the difference cancels. Measured on PipeWire 1.0.5 and 1.6.11: the loopback reports no
+    /// latency, and each delay is its `-d` value within 0.01 ms.
     #[test]
     #[ignore = "needs a live PipeWire session"]
     fn measurement_sees_a_loopback_delay() {
@@ -1629,10 +1630,15 @@ mod tests {
         let short = loopback_delay_ms(&backend, &sink, &sweeps, "0.05");
         let long = loopback_delay_ms(&backend, &sink, &sweeps, "0.25");
         eprintln!("measured delays: -d 0.05 gives {short:.2} ms, -d 0.25 gives {long:.2} ms");
-        for delay in [short, long] {
+        for (delay, expected) in [(short, 50.0), (long, 250.0)] {
             assert!(
                 (MIN_DELAY_MS..=MAX_DELAY_MS).contains(&delay),
                 "{delay} ms is outside the delay range"
+            );
+            assert!(
+                (delay - expected).abs() <= 5.0,
+                "{delay:.2} ms is not the loopback delay of {expected} ms: \
+                 the microphone's stamp rule is wrong"
             );
         }
         let difference = long - short;
