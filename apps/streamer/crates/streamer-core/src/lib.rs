@@ -2,6 +2,7 @@ pub mod audio;
 pub mod clock;
 pub mod config;
 pub mod connection;
+pub mod delay;
 pub mod dsp;
 pub mod encoder;
 pub mod engine;
