@@ -1,0 +1,125 @@
+"use client";
+
+import { audioContextManager } from "@/lib/audioContextManager";
+import { calibrateMicrophone, measureAndSetNudge, type MeasureError } from "@/lib/delayMeasurement/measure";
+import { calibrationText, errorMessage, resultText } from "@/lib/delayMeasurement/messages";
+import { createWebAudioIo } from "@/lib/delayMeasurement/webAudioIo";
+import { cn } from "@/lib/utils";
+import { getFilteredOutputLatencyMs, useGlobalStore } from "@/store/global";
+import { useEffect, useRef, useState } from "react";
+
+type Layout = "desktop" | "mobile";
+type Mode = "measure" | "calibrate";
+
+interface Message {
+  tone: "result" | "error";
+  line: string;
+  note: string | null;
+  round: string | null;
+}
+
+export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
+  const [mode, setMode] = useState<Mode | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [message, setMessage] = useState<Message | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+  const mobile = layout === "mobile";
+  const running = mode !== null;
+
+  // Leaving the page aborts a run; the io closes the microphone and unmutes the room.
+  useEffect(() => () => controllerRef.current?.abort(), []);
+
+  const showError = (error: MeasureError) => {
+    const line = errorMessage(error);
+    setMessage(line ? { tone: "error", line, note: null, round: null } : null);
+  };
+
+  const run = async (next: Mode) => {
+    if (controllerRef.current) {
+      controllerRef.current.abort();
+      return;
+    }
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setMode(next);
+    setProgress(0);
+    setMessage(null);
+    const io = createWebAudioIo();
+    const opts = { random: Math.random, signal: controller.signal, onProgress: setProgress };
+    try {
+      if (next === "measure") {
+        const result = await measureAndSetNudge(
+          io,
+          {
+            outputLatencyMs: getFilteredOutputLatencyMs,
+            currentNudgeMs: () => useGlobalStore.getState().nudgeOffsetMs,
+            applyNudgeDelta: (amountMs) => useGlobalStore.getState().nudge({ amountMs }),
+          },
+          opts
+        );
+        if (result.ok) {
+          const text = resultText(result);
+          setMessage({ tone: "result", line: text.line, note: text.note, round: result.band });
+        } else {
+          showError(result.error);
+        }
+      } else {
+        const result = await calibrateMicrophone(
+          io,
+          {
+            rawOutputLatencyMs: () => (audioContextManager.getContext().outputLatency ?? 0) * 1000,
+            baseLatencyMs: () => (audioContextManager.getContext().baseLatency ?? 0) * 1000,
+          },
+          opts
+        );
+        if (result.ok)
+          setMessage({ tone: "result", line: calibrationText(result.micDelayMs), note: null, round: null });
+        else showError(result.error);
+      }
+    } finally {
+      controllerRef.current = null;
+      setMode(null);
+    }
+  };
+
+  const label = running ? `Measuring ${progress}/8` : "Measure delay";
+
+  return (
+    <div className={cn("flex flex-col gap-1", mobile ? "gap-1.5" : "items-start")}>
+      <div className={cn("flex items-center", mobile ? "gap-3" : "gap-2")}>
+        <button
+          className={cn(
+            "flex items-center gap-2 font-mono text-neutral-400 transition-colors",
+            mobile
+              ? "text-sm px-2 py-2 rounded-md active:text-white active:bg-neutral-800"
+              : "text-[11px] p-1 rounded-sm hover:text-white hover:bg-neutral-800"
+          )}
+          onClick={() => void run(mode ?? "measure")}
+        >
+          <span className={cn("size-2 rounded-full bg-blue-500", running && "animate-pulse")} />
+          {label}
+        </button>
+        {!running && (
+          <button
+            className={cn(
+              "font-mono text-neutral-500 transition-colors",
+              mobile
+                ? "text-xs px-2 py-2 rounded-md active:text-neutral-300 active:bg-neutral-800"
+                : "text-[10px] p-1 rounded-sm hover:text-neutral-300 hover:bg-neutral-800"
+            )}
+            onClick={() => void run("calibrate")}
+          >
+            Calibrate microphone
+          </button>
+        )}
+      </div>
+      {message && (
+        <div className={cn("font-mono", mobile ? "px-2 text-xs" : "px-1 text-[10px]")}>
+          <p className={message.tone === "error" ? "text-red-500/70" : "text-neutral-400"}>{message.line}</p>
+          {message.note && <p className="text-neutral-500">{message.note}</p>}
+          {message.round && <p className="text-neutral-600">{message.round}</p>}
+        </div>
+      )}
+    </div>
+  );
+};
