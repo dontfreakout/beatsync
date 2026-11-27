@@ -78,7 +78,8 @@ export function MeasureDelayButton() {
       <button
         type="button"
         title={running ? DISTANCE_HINT : undefined}
-        disabled={outputFailed}
+        // A run stays cancellable when the output fails during it.
+        disabled={outputFailed && !running}
         className="flex cursor-pointer items-center gap-2 rounded-sm p-1 font-mono text-[11px] text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
         onClick={() => void run()}
       >
