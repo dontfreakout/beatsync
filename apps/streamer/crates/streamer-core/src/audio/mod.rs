@@ -42,6 +42,8 @@ pub enum AudioError {
     Unavailable(String),
     /// `start` while routing is already started.
     AlreadyStarted,
+    /// No microphone that the measurement may use.
+    NoMicrophone,
     /// Any other backend failure.
     Backend(String),
 }
@@ -57,6 +59,9 @@ impl fmt::Display for AudioError {
                 )
             }
             Self::AlreadyStarted => f.write_str("Audio routing is already started"),
+            Self::NoMicrophone => {
+                f.write_str("No microphone found. Connect one that is not the Bluetooth speaker.")
+            }
             Self::Backend(message) => f.write_str(message),
         }
     }
@@ -212,6 +217,13 @@ pub trait AudioBackend: Send + Sync {
     fn open_output(&self, io: OutputIo) -> Result<(), AudioError>;
     /// Closes the output; does nothing when none is open.
     fn close_output(&self) -> Result<(), AudioError>;
+    /// Opens the microphone ([`microphone::choose_microphone`]) and captures it into
+    /// `io.capture_tx`; returns the `node.name` it captures. An open microphone is closed
+    /// first. Fails with [`AudioError::NoMicrophone`] when no source may be used. A failure
+    /// after the answer arrives as [`AudioEvent::Failed`] on `io.events` and closes it.
+    fn open_microphone(&self, io: AudioIo) -> Result<String, AudioError>;
+    /// Closes the microphone; does nothing when none is open.
+    fn close_microphone(&self) -> Result<(), AudioError>;
 }
 
 #[cfg(test)]

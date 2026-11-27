@@ -18,7 +18,7 @@ use crate::audio::{CHUNK_MAX_FRAMES, CapturedChunk, PlayoutShared};
 pub(super) const CAPTURE_NAME: &str = "beatsync-capture";
 
 /// Most buffers one callback takes; normally there is exactly one per cycle.
-const MAX_HELD: usize = 8;
+pub(super) const MAX_HELD: usize = 8;
 
 pub(super) type CaptureStream = MediaStream<CaptureState>;
 
@@ -143,7 +143,7 @@ pub(super) fn emit_chunks(
 
 /// Pushes `chunk` into the ring with the frames lost before it. A full ring drops the chunk,
 /// counts it and adds its frames to `lost_frames`. Real-time safe.
-fn push_chunk(
+pub(super) fn push_chunk(
     tx: &mut rtrb::Producer<CapturedChunk>,
     shared: &PlayoutShared,
     lost_frames: &mut usize,
@@ -159,7 +159,7 @@ fn push_chunk(
 }
 
 /// The valid bytes of a buffer's first data plane.
-fn valid_bytes<'b>(buffer: &'b mut Buffer<'_>) -> &'b [u8] {
+pub(super) fn valid_bytes<'b>(buffer: &'b mut Buffer<'_>) -> &'b [u8] {
     let Some(data) = buffer.datas_mut().first_mut() else {
         return &[];
     };

@@ -24,6 +24,7 @@ use pw::stream::StreamState;
 use pw::types::ObjectType;
 
 use super::capture::connect_capture;
+use super::microphone::{MicrophoneStream, connect_microphone};
 use super::playback::{
     NO_LOCAL_OUTPUT, PlaybackStream, connect_playback, default_node_name, local_copy_allowed,
 };
@@ -64,6 +65,14 @@ pub(super) enum Command {
         reply: Reply<()>,
     },
     CloseOutput(Reply<()>),
+    /// Opens the microphone, after closing an open one. Without `target` (a `node.name`) it
+    /// takes the choice of [`choose_microphone`]; tests pin it. Answers the `node.name`.
+    OpenMicrophone {
+        io: AudioIo,
+        target: Option<String>,
+        reply: Reply<String>,
+    },
+    CloseMicrophone(Reply<()>),
     /// Stops routing if started, closes the output, then ends the thread.
     Quit,
     /// Writes a `target.object` entry for `subject` (tests provoke a refused write).
@@ -89,7 +98,7 @@ pub(super) enum Command {
     /// From now on the worker takes `value` as the `default.audio.source` metadata value
     /// (`None`: no default source).
     #[cfg(test)]
-    #[allow(dead_code)] // Task 5's microphone tests send it.
+    #[allow(dead_code)] // Task 8's microphone integration tests send it.
     FakeDefaultSource {
         value: Option<String>,
         reply: Reply<()>,
@@ -113,8 +122,8 @@ pub(super) enum Command {
 pub(super) struct Request {
     pub command: Command,
     /// After this a `Start`, `UpdateApps`, `OpenOutput` or `ListApps` is dropped unrun, so
-    /// nothing happens that no caller hears about. `Stop`, `CloseOutput` and `Quit` only
-    /// undo, so they always run.
+    /// nothing happens that no caller hears about. `Stop`, `CloseOutput`,
+    /// `CloseMicrophone` and `Quit` only undo, so they always run.
     pub expires: Option<Instant>,
 }
 
@@ -122,7 +131,10 @@ impl Request {
     fn is_expired(&self, now: Instant) -> bool {
         let undoes = matches!(
             self.command,
-            Command::Stop(_) | Command::CloseOutput(_) | Command::Quit
+            Command::Stop(_)
+                | Command::CloseOutput(_)
+                | Command::CloseMicrophone(_)
+                | Command::Quit
         );
         !undoes && self.expires.is_some_and(|at| now >= at)
     }
@@ -203,6 +215,13 @@ struct Stopping {
 /// The output: one playback stream for the whole connection, independent of the session.
 struct Output {
     stream: PlaybackStream,
+    /// Where its failure goes.
+    events: tokio::sync::mpsc::UnboundedSender<AudioEvent>,
+}
+
+/// The microphone: one capture stream, independent of the session and the output.
+struct Microphone {
+    stream: MicrophoneStream,
     /// Where its failure goes.
     events: tokio::sync::mpsc::UnboundedSender<AudioEvent>,
 }
@@ -375,6 +394,7 @@ struct Worker {
     session: Option<Session>,
     stopping: Option<Stopping>,
     output: Option<Output>,
+    microphone: Option<Microphone>,
     /// Set when the connection to PipeWire is gone.
     lost: Option<String>,
     quit: bool,
@@ -419,6 +439,7 @@ impl Worker {
             session: None,
             stopping: None,
             output: None,
+            microphone: None,
             lost: None,
             quit: false,
             sinks_created: 0,
@@ -524,6 +545,7 @@ impl Worker {
                 session.fail(message);
             }
             self.fail_output("the connection to PipeWire was lost".to_string());
+            self.fail_microphone();
             return;
         }
         if let Some(session) = &mut self.session
@@ -857,10 +879,18 @@ impl Worker {
                     self.output = None;
                     let _ = reply.send(Ok(()));
                 }
+                Command::OpenMicrophone { io, target, reply } => {
+                    let _ = reply.send(self.open_microphone(io, target));
+                }
+                Command::CloseMicrophone(reply) => {
+                    self.microphone = None;
+                    let _ = reply.send(Ok(()));
+                }
                 Command::Quit => {
                     self.quit = true;
                     self.begin_stop(None, now);
                     self.output = None;
+                    self.microphone = None;
                 }
                 #[cfg(test)]
                 Command::WriteTarget { subject, reply } => {
@@ -1042,8 +1072,6 @@ impl Worker {
 
     /// The microphone to record: the default source unless it is Bluetooth (see
     /// [`choose_microphone`]). Joins each source node with the `device.api` of its device.
-    // Task 5 calls it.
-    #[allow(dead_code)]
     fn microphone_choice(&self) -> MicChoice {
         let sources: Vec<SourceNode> = self
             .source_nodes
@@ -1107,6 +1135,45 @@ impl Worker {
         Ok(())
     }
 
+    /// Opens the microphone with the ends of `io`, after closing an open one. `target` is a
+    /// `node.name`; without it the choice of [`Self::microphone_choice`] applies.
+    fn open_microphone(
+        &mut self,
+        io: AudioIo,
+        target: Option<String>,
+    ) -> Result<String, AudioError> {
+        self.microphone = None;
+        if let Some(lost) = &self.lost {
+            return Err(AudioError::Backend(lost.clone()));
+        }
+        let name = match target {
+            Some(name) => name,
+            None => match self.microphone_choice() {
+                MicChoice::Use(name) => name,
+                MicChoice::NoUsableMicrophone => return Err(AudioError::NoMicrophone),
+            },
+        };
+        let id = self.next_media_id();
+        let on_state = self.state_recorder(id);
+        let AudioIo {
+            capture_tx,
+            shared,
+            events,
+        } = io;
+        let stream = connect_microphone(&self.core, &name, capture_tx, shared, id, on_state)
+            .map_err(AudioError::Backend)?;
+        self.microphone = Some(Microphone { stream, events });
+        Ok(name)
+    }
+
+    /// Closes the microphone and reports that it stopped.
+    fn fail_microphone(&mut self) {
+        if let Some(Microphone { stream, events }) = self.microphone.take() {
+            drop(stream);
+            let _ = events.send(AudioEvent::Failed("The microphone stopped.".into()));
+        }
+    }
+
     /// Closes the output and reports `reason`; a running session goes on.
     fn fail_output(&mut self, reason: String) {
         if let Some(Output { stream, events }) = self.output.take() {
@@ -1130,6 +1197,8 @@ impl Worker {
             };
             if self.output.as_ref().is_some_and(|o| o.stream.id == id) {
                 self.fail_output(output_reason);
+            } else if self.microphone.as_ref().is_some_and(|m| m.stream.id == id) {
+                self.fail_microphone();
             } else if let Some(session) = &mut self.session
                 && let Some(label) = session.remove_stream(id)
             {

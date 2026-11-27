@@ -10,6 +10,7 @@ use super::{AppInfo, AudioBackend, AudioError, AudioIo, OutputIo};
 
 mod capture;
 mod media;
+mod microphone;
 mod playback;
 mod routing;
 mod thread;
@@ -116,6 +117,18 @@ impl AudioBackend for PipeWireBackend {
 
     fn close_output(&self) -> Result<(), AudioError> {
         self.call(Command::CloseOutput)
+    }
+
+    fn open_microphone(&self, io: AudioIo) -> Result<String, AudioError> {
+        self.call(|reply| Command::OpenMicrophone {
+            io,
+            target: None,
+            reply,
+        })
+    }
+
+    fn close_microphone(&self) -> Result<(), AudioError> {
+        self.call(Command::CloseMicrophone)
     }
 }
 
