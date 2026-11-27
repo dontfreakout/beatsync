@@ -25,6 +25,10 @@ const SCHEDULE_PUSH_WAIT: Duration = Duration::from_millis(200);
 const SCHEDULE_PUSH_RETRY: Duration = Duration::from_millis(5);
 /// The microphone ring is drained at least this often during a round, so it never fills.
 const DRAIN_INTERVAL_NS: i64 = 100_000_000;
+/// How long an open microphone may take to deliver its first chunk.
+const FIRST_CHUNK_WAIT: Duration = Duration::from_secs(2);
+/// How often the wait for the first chunk looks into the microphone ring.
+const FIRST_CHUNK_POLL: Duration = Duration::from_millis(5);
 
 /// How far the current round is. The window shows "Measuring {played}/{of}".
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -44,7 +48,7 @@ pub enum MeasureError {
     Busy,
     /// No microphone that the measurement may use.
     NoMicrophone,
-    /// The microphone could not be opened or stopped during a round.
+    /// The microphone could not be opened, sent no audio, or stopped during a round.
     MicrophoneFailed,
     /// No round found the sweeps.
     NotFound,
@@ -208,11 +212,13 @@ impl<M: Microphone> Measurements<M> {
                 return Err(MeasureError::MicrophoneFailed);
             }
         }
-        self.shared.room_muted.store(true, Ordering::Relaxed);
         let mut mic = MicInput {
             rx: capture_rx,
             events: events_rx,
         };
+        // A microphone that delivers nothing would give two silent rounds and "not found".
+        mic.first_chunk(cancel).await?;
+        self.shared.room_muted.store(true, Ordering::Relaxed);
         let mut random = XorShift64::seeded();
         let result = self
             .rounds(&mut mic, &mut random, cancel, on_progress)
@@ -314,11 +320,7 @@ impl<M: Microphone> Measurements<M> {
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 () = cancelled(cancel) => return Err(MeasureError::Cancelled),
-                Some(event) = mic.events.recv() => {
-                    let (AudioEvent::Failed(message) | AudioEvent::OutputFailed(message)) = event;
-                    eprintln!("streamer: the microphone failed: {message}");
-                    return Err(MeasureError::MicrophoneFailed);
-                }
+                Some(event) = mic.events.recv() => return Err(microphone_failed(event)),
             }
         }
 
@@ -365,6 +367,30 @@ struct MicInput {
 }
 
 impl MicInput {
+    /// Waits until the microphone has delivered a chunk; `MicrophoneFailed` when it fails or
+    /// delivers none within [`FIRST_CHUNK_WAIT`].
+    async fn first_chunk(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), MeasureError> {
+        let deadline = Instant::now() + FIRST_CHUNK_WAIT;
+        while self.rx.is_empty() {
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "streamer: the microphone sent no audio within {} s",
+                    FIRST_CHUNK_WAIT.as_secs()
+                );
+                return Err(MeasureError::MicrophoneFailed);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(FIRST_CHUNK_POLL) => {}
+                () = cancelled(cancel) => return Err(MeasureError::Cancelled),
+                Some(event) = self.events.recv() => return Err(microphone_failed(event)),
+            }
+        }
+        Ok(())
+    }
+
     /// Moves the waiting chunks into `recording`; chunks that ended before `from_ns` (an
     /// earlier round) are dropped.
     fn drain(&mut self, recording: &mut MicRecording, from_ns: i64) {
@@ -375,6 +401,13 @@ impl MicInput {
             }
         }
     }
+}
+
+/// Logs a failure event of the microphone.
+fn microphone_failed(event: AudioEvent) -> MeasureError {
+    let (AudioEvent::Failed(message) | AudioEvent::OutputFailed(message)) = event;
+    eprintln!("streamer: the microphone failed: {message}");
+    MeasureError::MicrophoneFailed
 }
 
 /// Completes when the measurement is cancelled, or its canceller is gone.
@@ -538,6 +571,17 @@ mod tests {
         })
         .await;
         mic.unwrap()
+    }
+
+    /// The microphone delivers one silent chunk, so the measurement goes on to round 1.
+    fn deliver_a_chunk(mic: &mut AudioIo) {
+        let chunk = CapturedChunk {
+            mono_ns_first_frame: mono_ns(),
+            frames: CHUNK_MAX_FRAMES,
+            samples: [0.0; CHUNK_MAX_FRAMES * 2],
+            lost_frames: 0,
+        };
+        assert!(mic.capture_tx.push(chunk).is_ok(), "the ring has room");
     }
 
     fn recorder() -> (
@@ -728,7 +772,8 @@ mod tests {
         let (mut mixer, shared) = take_mixer(&backend);
         let (progress, on_progress) = recorder();
         let measuring = handle.measure_delay(on_progress);
-        let _mic = opened_mic(&backend).await;
+        let mut mic = opened_mic(&backend).await;
+        deliver_a_chunk(&mut mic);
         wait_until("the round starts", || !progress.lock().unwrap().is_empty()).await;
         assert!(muted(&shared), "the room is muted during the round");
         handle.cancel_measure_delay();
@@ -755,7 +800,8 @@ mod tests {
         let (handle, backend, _cache) = joined("measure-leave").await;
         let shared = backend.output_track().expect("the output is open").0;
         let measuring = handle.measure_delay(|_| {});
-        let _mic = opened_mic(&backend).await;
+        let mut mic = opened_mic(&backend).await;
+        deliver_a_chunk(&mut mic);
         wait_until("the room is muted", || muted(&shared)).await;
         handle.shutdown().await;
         assert_eq!(
@@ -792,12 +838,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_microphone_that_sends_nothing_fails_within_two_seconds() {
+        // An open microphone that delivers no chunk ends the measurement before round 1,
+        // instead of two silent rounds that end as "not found".
+        let (handle, backend, _cache) = joined("measure-silent-mic").await;
+        let shared = backend.output_track().expect("the output is open").0;
+        let began = Instant::now();
+        let measuring = handle.measure_delay(|_| {});
+        // The ring stays open and empty.
+        let _mic = opened_mic(&backend).await;
+        let result = outcome(measuring).await;
+        let took = began.elapsed();
+        assert_eq!(
+            failed(&result),
+            Some(MeasureError::MicrophoneFailed),
+            "{result:?}"
+        );
+        assert!(took < Duration::from_secs(3), "it took {took:?}");
+        assert_eq!(
+            backend.calls(),
+            ["open_output", "open_microphone", "close_microphone"]
+        );
+        assert!(!muted(&shared));
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_mic_failure_ends_the_measurement() {
         // A microphone that stops (unplugged) ends the round at once, cleaned up.
         let (handle, backend, _cache) = joined("measure-mic-failure").await;
         let shared = backend.output_track().expect("the output is open").0;
         let measuring = handle.measure_delay(|_| {});
-        let mic = opened_mic(&backend).await;
+        let mut mic = opened_mic(&backend).await;
+        deliver_a_chunk(&mut mic);
         wait_until("the room is muted", || muted(&shared)).await;
         let failure = AudioEvent::Failed("The microphone stopped.".to_string());
         mic.events.send(failure).unwrap();
