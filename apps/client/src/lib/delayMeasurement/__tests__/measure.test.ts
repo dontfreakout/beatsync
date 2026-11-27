@@ -18,9 +18,9 @@ const MIC = "mic-1";
 type RoundScript =
   | { kind: "delay"; delayMs: number | (number | null)[] }
   | { kind: "noise" }
-  | { kind: "changed" }
+  | { kind: "changed"; delayMs: number }
   | { kind: "throw"; error: Error }
-  | { kind: "wait"; gate: Promise<void> };
+  | { kind: "wait"; gate: Promise<void>; delayMs: number };
 
 class FakeIo implements MeasurementIo {
   readonly sampleRate = SAMPLE_RATE;
@@ -60,7 +60,7 @@ class FakeIo implements MeasurementIo {
       playFrames,
       recordingStartFrame,
       lengthFrames,
-      delayMs: script.kind === "delay" ? script.delayMs : offsetsMs.map(() => null),
+      delayMs: "delayMs" in script ? script.delayMs : offsetsMs.map(() => null),
       noiseRms: 0.1 * band.level,
     });
     for (let n = 1; n <= 8; n++) onSweep(n);
@@ -134,7 +134,7 @@ describe("measureAndSetNudge", () => {
   });
 
   it("fails with devices-changed and sets no nudge", async () => {
-    const io = new FakeIo([{ kind: "changed" }]);
+    const io = new FakeIo([{ kind: "changed", delayMs: 150 }]);
     const d = deps(io);
     expect(await measureAndSetNudge(io, d.deps, options())).toEqual({ ok: false, error: "devices-changed" });
     expect(d.applied).toEqual([]);
@@ -144,7 +144,7 @@ describe("measureAndSetNudge", () => {
     const controller = new AbortController();
     let release = () => {};
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const io = new FakeIo([{ kind: "wait", gate }]);
+    const io = new FakeIo([{ kind: "wait", gate, delayMs: 150 }]);
     const d = deps(io);
     const pending = measureAndSetNudge(io, d.deps, options(controller.signal));
     while (!io.calls.includes("round")) await Promise.resolve();
@@ -177,7 +177,7 @@ describe("measureAndSetNudge", () => {
   it("returns busy for a second start while one runs, without touching io", async () => {
     let release = () => {};
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const first = new FakeIo([{ kind: "wait", gate }]);
+    const first = new FakeIo([{ kind: "wait", gate, delayMs: 150 }]);
     const second = new FakeIo([]);
     const pending = measureDelay(first, options());
     expect(await measureDelay(second, options())).toEqual({ ok: false, error: "busy" });
