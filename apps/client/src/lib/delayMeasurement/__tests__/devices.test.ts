@@ -10,6 +10,23 @@ const input = (deviceId: string, groupId: string, label = deviceId): Entry => ({
 });
 
 describe("resolveMicDeviceId", () => {
+  it("returns the only physical input when the default alias has its own group and a localized label (Linux Chrome)", () => {
+    const devices = [
+      input("default", "e13b0ba3ac25", "Výchozí"),
+      input("6b50c9e6646c", "ccc2d0c8e4b3", "Ryzen HD Audio Controller Analogové stereo"),
+    ];
+    expect(resolveMicDeviceId(devices, "default")).toBe("6b50c9e6646c");
+  });
+
+  it("stays null with two physical inputs and no match for the default alias", () => {
+    const devices = [
+      input("default", "e13b0ba3ac25", "Výchozí"),
+      input("a", "g-a", "Mic A"),
+      input("b", "g-b", "Mic B"),
+    ];
+    expect(resolveMicDeviceId(devices, "default")).toBeNull();
+  });
+
   it("passes a real device id through", () => {
     expect(resolveMicDeviceId([input("default", "g1"), input("abc", "g1")], "abc")).toBe("abc");
   });
@@ -37,12 +54,12 @@ describe("resolveMicDeviceId", () => {
   });
 
   it("returns null when no other input has the group", () => {
-    expect(resolveMicDeviceId([input("default", "g1"), input("a", "g2")], "default")).toBeNull();
+    expect(resolveMicDeviceId([input("default", "g1"), input("a", "g2"), input("b", "g3")], "default")).toBeNull();
   });
 
   it("returns null for an empty group id or a missing default entry", () => {
-    expect(resolveMicDeviceId([input("default", ""), input("a", "")], "default")).toBeNull();
-    expect(resolveMicDeviceId([input("a", "g1")], "default")).toBeNull();
+    expect(resolveMicDeviceId([input("default", ""), input("a", ""), input("b", "")], "default")).toBeNull();
+    expect(resolveMicDeviceId([input("a", "g1"), input("b", "g2")], "default")).toBeNull();
   });
 
   it("ignores output devices", () => {

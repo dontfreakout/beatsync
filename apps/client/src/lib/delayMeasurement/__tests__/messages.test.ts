@@ -38,6 +38,8 @@ describe("errorMessage", () => {
     "devices-changed": "The audio devices changed. Try again.",
     "output-untrusted": "Switch the output to the computer's speakers or wired speakers first.",
     "calibration-range": "Calibration failed. Try again.",
+    "mic-unknown":
+      "The browser does not show which microphone it uses. Disconnect the other microphones and try again.",
     "audio-off": "Start the audio first.",
     cancelled: null,
     busy: null,

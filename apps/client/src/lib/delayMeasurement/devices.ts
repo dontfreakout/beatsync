@@ -5,11 +5,20 @@ const DEFAULT_LABEL_PREFIX = "Default - ";
 
 /**
  * The physical microphone behind a getUserMedia track. Chrome reports "default" for the default
- * input, so the id is resolved to the real entry of the same group. Null when it is ambiguous.
+ * input, so the id is resolved to the real entry of the same group, else to the only physical input.
+ * Null when it is ambiguous.
  */
 export function resolveMicDeviceId(devices: DeviceEntry[], settingsDeviceId: string): string | null {
   if (!ALIASES.includes(settingsDeviceId)) return settingsDeviceId;
   const inputs = devices.filter((d) => d.kind === "audioinput");
+  const matched = matchDefaultAlias(inputs);
+  if (matched !== null) return matched;
+  // Chrome on Linux gives the default alias its own group and a localized label: only one physical input is certain
+  const physical = inputs.filter((d) => !ALIASES.includes(d.deviceId));
+  return physical.length === 1 ? physical[0]!.deviceId : null;
+}
+
+function matchDefaultAlias(inputs: DeviceEntry[]): string | null {
   const standard = inputs.find((d) => d.deviceId === "default");
   if (!standard || standard.groupId === "") return null;
   const sameGroup = inputs.filter((d) => !ALIASES.includes(d.deviceId) && d.groupId === standard.groupId);

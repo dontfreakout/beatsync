@@ -17,7 +17,8 @@ export type MeasureError =
   | "cancelled"
   | "busy"
   | "output-untrusted"
-  | "calibration-range";
+  | "calibration-range"
+  | "mic-unknown";
 
 export class MeasureIoError extends Error {
   constructor(public code: MeasureError) {
@@ -193,7 +194,8 @@ export function calibrateMicrophone(
       outputLatencyMs: rawOutputLatencyMs,
       baseLatencyMs: deps.baseLatencyMs(),
     });
-    if (!calibration.ok || outcome.micDeviceId === null) return { ok: false, error: "calibration-range" };
+    if (outcome.micDeviceId === null) return { ok: false, error: "mic-unknown" };
+    if (!calibration.ok) return { ok: false, error: "calibration-range" };
     saveMicDelayMs(outcome.micDeviceId, calibration.micDelayMs);
     return { ok: true, micDelayMs: calibration.micDelayMs };
   });

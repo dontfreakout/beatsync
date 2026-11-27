@@ -234,7 +234,7 @@ describe("calibrateMicrophone", () => {
 
   it("does not save when the microphone device is unknown", async () => {
     const io = new FakeIo([{ kind: "delay", delayMs: 60 }], undefined, null);
-    expect(await calibrateMicrophone(io, calDeps(20), options())).toEqual({ ok: false, error: "calibration-range" });
+    expect(await calibrateMicrophone(io, calDeps(20), options())).toEqual({ ok: false, error: "mic-unknown" });
     expect(localStorage.length).toBe(0);
   });
 
