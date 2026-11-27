@@ -33,7 +33,7 @@ use super::routing::{
 };
 use super::{INIT_TIMEOUT, OWN_APP_NAME, SINK_TIMEOUT, STOP_TIMEOUT};
 use crate::audio::apps::{MetaValue, StreamNode, WirePlumber, check_versions, group_apps};
-use crate::audio::microphone::{MicChoice, SourceNode, choose_microphone};
+use crate::audio::microphone::{MicChoice, SourceNode, choose_microphone, join_sources};
 use crate::audio::{AppInfo, AudioError, AudioEvent, AudioIo, OutputIo};
 use crate::mixer::Mixer;
 
@@ -93,14 +93,6 @@ pub(super) enum Command {
     #[cfg(test)]
     FakeDefaultSink {
         value: String,
-        reply: Reply<()>,
-    },
-    /// From now on the worker takes `value` as the `default.audio.source` metadata value
-    /// (`None`: no default source).
-    #[cfg(test)]
-    #[allow(dead_code)] // Task 8's microphone integration tests send it.
-    FakeDefaultSource {
-        value: Option<String>,
         reply: Reply<()>,
     },
     /// Destroys the session's sink through its proxy, with the capture still connected: the
@@ -411,10 +403,6 @@ struct Worker {
     /// The `default.audio.sink` value of [`Command::FakeDefaultSink`].
     #[cfg(test)]
     fake_default_sink: Option<String>,
-    /// The `default.audio.source` value of [`Command::FakeDefaultSource`]; the outer `Some`
-    /// means a fake is set.
-    #[cfg(test)]
-    fake_default_source: Option<Option<String>>,
 }
 
 impl Worker {
@@ -446,8 +434,6 @@ impl Worker {
             media_created: 0,
             device_apis: BTreeMap::new(),
             source_nodes: BTreeMap::new(),
-            #[cfg(test)]
-            fake_default_source: None,
             #[cfg(test)]
             test_sinks: Vec::new(),
             #[cfg(test)]
@@ -915,11 +901,6 @@ impl Worker {
                     let _ = reply.send(Ok(()));
                 }
                 #[cfg(test)]
-                Command::FakeDefaultSource { value, reply } => {
-                    self.fake_default_source = Some(value);
-                    let _ = reply.send(Ok(()));
-                }
-                #[cfg(test)]
                 Command::DropSink(reply) => {
                     if let Some(session) = &mut self.session {
                         session.drop_sink();
@@ -1071,25 +1052,13 @@ impl Worker {
     }
 
     /// The microphone to record: the default source unless it is Bluetooth (see
-    /// [`choose_microphone`]). Joins each source node with the `device.api` of its device.
+    /// [`choose_microphone`]), with each source node joined to the `device.api` of its
+    /// device ([`join_sources`]).
     fn microphone_choice(&self) -> MicChoice {
-        let sources: Vec<SourceNode> = self
-            .source_nodes
-            .values()
-            .map(|(node, device_id)| SourceNode {
-                device_api: device_id.and_then(|id| self.device_apis.get(&id).cloned()),
-                ..node.clone()
-            })
-            .collect();
+        let sources = join_sources(&self.device_apis, &self.source_nodes);
         let inbox = self.inbox.borrow();
-        #[cfg(test)]
-        let default = self
-            .fake_default_source
-            .as_ref()
-            .unwrap_or(&inbox.default_source);
-        #[cfg(not(test))]
-        let default = &inbox.default_source;
-        choose_microphone(default.as_deref().map(default_node_name), &sources)
+        let default = inbox.default_source.as_deref().map(default_node_name);
+        choose_microphone(default, &sources)
     }
 
     /// Whether the default output is not one of this process's sinks.

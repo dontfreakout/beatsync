@@ -3,6 +3,8 @@
 //! The measurement must not record the Bluetooth speaker's own microphone: that switches
 //! the speaker to the call profile.
 
+use std::collections::BTreeMap;
+
 /// The `device.api` of Bluetooth devices.
 const BLUETOOTH_API: &str = "bluez5";
 
@@ -27,6 +29,22 @@ pub enum MicChoice {
     Use(String),
     /// No source that is not Bluetooth and not our own.
     NoUsableMicrophone,
+}
+
+/// The registry's source nodes, each with the `device.api` of its device. `device_apis`
+/// holds the `device.api` of the Device globals by registry id; `source_nodes` holds each
+/// source node with its `device.id`. A source whose device is not known keeps `None`.
+pub fn join_sources(
+    device_apis: &BTreeMap<u32, String>,
+    source_nodes: &BTreeMap<u32, (SourceNode, Option<u32>)>,
+) -> Vec<SourceNode> {
+    source_nodes
+        .values()
+        .map(|(node, device_id)| SourceNode {
+            device_api: device_id.and_then(|id| device_apis.get(&id).cloned()),
+            ..node.clone()
+        })
+        .collect()
 }
 
 fn usable(source: &SourceNode) -> bool {
@@ -161,6 +179,47 @@ mod tests {
         assert_eq!(
             choose_microphone(Some("alsa_input.x"), &sources),
             use_node("bluez_input.looks_bluetooth")
+        );
+    }
+
+    #[test]
+    fn the_registry_join_gives_each_source_its_device_api() {
+        // The worker keeps the Device globals' `device.api` by id and the source nodes with
+        // their `device.id`; the join decides which sources are Bluetooth.
+        let node = |name: &str, device: Option<u32>, priority: i64| {
+            let source = SourceNode {
+                node_name: name.to_string(),
+                has_device: device.is_some(),
+                device_api: None,
+                priority_session: Some(priority),
+            };
+            (source, device)
+        };
+        let device_apis = BTreeMap::from([(30, "bluez5".to_string()), (31, "alsa".to_string())]);
+        let source_nodes = BTreeMap::from([
+            (40, node("bluez_input.speaker", Some(30), 3000)),
+            (41, node("alsa_input.usb", Some(31), 1000)),
+            (42, node("alsa_input.unknown", Some(99), 2000)),
+            (43, node("virtual", None, 500)),
+        ]);
+        let sources = join_sources(&device_apis, &source_nodes);
+        let apis: Vec<_> = sources
+            .iter()
+            .map(|s| (s.node_name.as_str(), s.has_device, s.device_api.as_deref()))
+            .collect();
+        assert_eq!(
+            apis,
+            [
+                ("bluez_input.speaker", true, Some("bluez5")),
+                ("alsa_input.usb", true, Some("alsa")),
+                ("alsa_input.unknown", true, None),
+                ("virtual", false, None),
+            ]
+        );
+        // The Bluetooth default and the source of an unknown device are skipped.
+        assert_eq!(
+            choose_microphone(Some("bluez_input.speaker"), &sources),
+            use_node("alsa_input.usb")
         );
     }
 
