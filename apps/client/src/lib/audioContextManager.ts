@@ -291,12 +291,15 @@ class AudioContextManager {
     // Bluetooth keepalive: prevents A2DP buffer from resettling between pause/play
     // cycles. Uses inaudibly quiet signal (-80dB) instead of gain=0, because browsers
     // optimize away gain=0 subgraphs and Bluetooth stacks treat that as silence.
+    // Connected straight to the destination, not through the chain: the room mute (delay
+    // measurement) and a room volume of 0 must not silence it, or the buffer could resettle
+    // and change the delay. At -80dB and 1Hz it needs neither the low-pass nor the master gain.
     const keepalive = this.audioContext.createOscillator();
     keepalive.frequency.value = 1; // 1Hz — below audible range
     const keepaliveGain = this.audioContext.createGain();
     keepaliveGain.gain.value = 0.0001; // -80dB, inaudible but not optimized away
     keepalive.connect(keepaliveGain);
-    keepaliveGain.connect(this.lowPassFilterNode);
+    keepaliveGain.connect(this.audioContext.destination);
     keepalive.start();
   }
 

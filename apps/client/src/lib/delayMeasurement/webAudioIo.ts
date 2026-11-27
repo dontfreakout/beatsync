@@ -96,7 +96,7 @@ export function createWebAudioIo(): MeasurementIo {
     cancelRound?.();
     round = null;
     if (recorder) {
-      recorder.port.postMessage("stop");
+      recorder.port.postMessage("close");
       recorder.port.onmessage = null;
       recorder.disconnect();
       recorder = null;
