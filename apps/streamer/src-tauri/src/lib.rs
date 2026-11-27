@@ -16,9 +16,10 @@ use commands::AppState;
 
 /// The exit cleanup gives up after this long (a hung audio backend). PipeWire then removes the
 /// sink with the process, and WirePlumber moves the streams back. Above the core's worst case
-/// of about 16 s: a start in progress, a queued app update, a queued `OpenMic` and `CloseMic`
-/// of a measurement, and the stop, up to 4 s each.
-const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// of about 24 s: six backend calls of up to 4 s each, one after another (a start in
+/// progress, a queued app update, a queued `OpenMic` and `CloseMic` of a measurement, the
+/// stop and the closing of the output).
+const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub fn run() {
     let app = tauri::Builder::default()
