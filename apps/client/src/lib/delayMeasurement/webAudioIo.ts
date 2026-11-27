@@ -1,5 +1,5 @@
 import { audioContextManager } from "@/lib/audioContextManager";
-import { isMicOnOutputDevice } from "./devices";
+import { isMicOnOutputDevice, resolveMicDeviceId } from "./devices";
 import { MeasureIoError, type MeasureError, type MeasurementIo, type RoundRecording } from "./measure";
 import { LEAD_MS, MAX_DELAY_MS, SWEEP_MS, TAIL_MS, type SweepBand } from "./params";
 import { RecordingBuffer } from "./recordingBuffer";
@@ -12,6 +12,8 @@ const ROUND_START_MARGIN_SEC = 0.05;
 const POLL_MS = 50;
 /** Wait after "stop" for the last recorder messages. */
 const DRAIN_MS = 50;
+/** A cancel fades the sweeps out over this time. */
+const CANCEL_RAMP_SEC = 0.005;
 
 /** Echo cancellation, noise suppression and gain control remove or change the sweeps. */
 const MIC_CONSTRAINTS: MediaTrackConstraints = {
@@ -93,26 +95,33 @@ export function createWebAudioIo(): MeasurementIo {
   };
 
   async function close(): Promise<void> {
-    cancelRound?.();
-    round = null;
-    if (recorder) {
-      recorder.port.postMessage("close");
-      recorder.port.onmessage = null;
-      recorder.disconnect();
-      recorder = null;
+    // A throw in an earlier step must not leave the microphone open or the room muted.
+    try {
+      cancelRound?.();
+      round = null;
+      if (recorder) {
+        recorder.port.postMessage("close");
+        recorder.port.onmessage = null;
+        recorder.disconnect();
+        recorder = null;
+      }
+      source?.disconnect();
+      source = null;
+    } finally {
+      try {
+        stream?.getTracks().forEach((track) => track.stop());
+        stream = null;
+        if (listeningForDevices) {
+          navigator.mediaDevices.removeEventListener("devicechange", onDeviceChange);
+          listeningForDevices = false;
+        }
+      } finally {
+        audioContextManager.setRoomMuted(false);
+      }
     }
-    source?.disconnect();
-    source = null;
-    stream?.getTracks().forEach((track) => track.stop());
-    stream = null;
-    if (listeningForDevices) {
-      navigator.mediaDevices.removeEventListener("devicechange", onDeviceChange);
-      listeningForDevices = false;
-    }
-    audioContextManager.setRoomMuted(false);
   }
 
-  async function open(): Promise<{ micDeviceId: string; reportedLatencySec?: number }> {
+  async function open(): Promise<{ micDeviceId: string | null; reportedLatencySec?: number }> {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new MeasureIoError("insecure");
 
     const context = audioContextManager.getContext();
@@ -153,7 +162,7 @@ export function createWebAudioIo(): MeasurementIo {
       audioContextManager.setRoomMuted(true);
 
       return {
-        micDeviceId: settings.deviceId ?? "default",
+        micDeviceId: resolveMicDeviceId(devices, settings.deviceId ?? ""),
         reportedLatencySec: typeof settings.latency === "number" ? settings.latency : undefined,
       };
     } catch (error) {
@@ -195,6 +204,12 @@ export function createWebAudioIo(): MeasurementIo {
       const sources: AudioBufferSourceNode[] = [];
       const timers: ReturnType<typeof setTimeout>[] = [];
       let settled = false;
+      let poll: ReturnType<typeof setInterval> | undefined;
+
+      // All sweeps go through one gain node: a cancel fades it out instead of cutting the sweeps.
+      const sweepGain = context.createGain();
+      sweepGain.gain.value = 1;
+      sweepGain.connect(audioContextManager.getDestination());
 
       const settle = (stopSweeps: boolean) => {
         settled = true;
@@ -203,10 +218,22 @@ export function createWebAudioIo(): MeasurementIo {
         signal.removeEventListener("abort", cancel);
         cancelRound = null;
         if (round?.buffer === buffer) round = null;
-        for (const sweepSource of sources) {
-          if (stopSweeps) sweepSource.stop();
-          sweepSource.disconnect();
+        const release = () => {
+          for (const sweepSource of sources) {
+            if (stopSweeps) sweepSource.stop();
+            sweepSource.disconnect();
+          }
+          sweepGain.disconnect();
+        };
+        if (!stopSweeps) {
+          release();
+          return;
         }
+        const now = context.currentTime;
+        sweepGain.gain.cancelScheduledValues(now);
+        sweepGain.gain.setValueAtTime(sweepGain.gain.value, now);
+        sweepGain.gain.linearRampToValueAtTime(0, now + CANCEL_RAMP_SEC);
+        setTimeout(release, CANCEL_RAMP_SEC * 1000 + 5);
       };
 
       const fail = (code: MeasureError) => {
@@ -232,18 +259,17 @@ export function createWebAudioIo(): MeasurementIo {
       signal.addEventListener("abort", cancel, { once: true });
       cancelRound = cancel;
 
-      const destination = audioContextManager.getDestination();
       playFrames.forEach((playFrame, n) => {
         const sweepSource = context.createBufferSource();
         sweepSource.buffer = sweepBuffer;
-        sweepSource.connect(destination);
+        sweepSource.connect(sweepGain);
         sweepSource.start(playFrame / sampleRate);
         sources.push(sweepSource);
         const delayMs = Math.max(0, (playFrame / sampleRate - context.currentTime) * 1000);
         timers.push(setTimeout(() => onSweep(n + 1), delayMs));
       });
 
-      const poll = setInterval(() => {
+      poll = setInterval(() => {
         // A suspended or interrupted context stops the clock: the round would never end
         if (context.state !== "running") {
           fail("audio-off");

@@ -1,11 +1,10 @@
 import { loadMicDelayMs, saveMicDelayMs } from "./calibrationStore";
 import { detectRound } from "./detect";
 import { chooseInputDelay, micDelayFromCalibration, webNudgeMs, type InputDelaySource } from "./formulas";
+import { MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS } from "@/lib/outputLatency";
 import { MAX_DELAY_MS, MIN_DELAY_MS, ROUNDS, type SweepBand } from "./params";
 import { makeGapsMs, playOffsetsMs } from "./sweep";
 
-/** Mirrors `MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS` in `@/store/global`. The store is not imported: it pulls Web Audio into tests. */
-const MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS = 100;
 
 export type MeasureError =
   | "insecure"
@@ -37,8 +36,11 @@ export interface RoundRecording {
 
 export interface MeasurementIo {
   readonly sampleRate: number;
-  /** Mutes the room audio, opens the microphone; throws MeasureIoError. */
-  open(): Promise<{ micDeviceId: string; reportedLatencySec?: number }>;
+  /**
+   * Mutes the room audio, opens the microphone; throws MeasureIoError.
+   * `micDeviceId` is the physical device, or null when it cannot be told.
+   */
+  open(): Promise<{ micDeviceId: string | null; reportedLatencySec?: number }>;
   /** Plays the sweeps at LEAD_MS + offsets and records until roundDurationMs. */
   runRound(
     band: SweepBand,
@@ -62,7 +64,7 @@ export type MeasureOutcome =
       delayMs: number;
       spreadMs: number;
       band: SweepBand["name"];
-      micDeviceId: string;
+      micDeviceId: string | null;
       reportedLatencySec?: number;
     }
   | { ok: false; error: MeasureError };
@@ -152,7 +154,7 @@ export function measureAndSetNudge(io: MeasurementIo, deps: NudgeDeps, opts: Mea
     const outcome = await measureWithIo(io, opts);
     if (!outcome.ok) return outcome;
     const { inputDelayMs, source } = chooseInputDelay({
-      calibratedMs: loadMicDelayMs(outcome.micDeviceId),
+      calibratedMs: outcome.micDeviceId === null ? null : loadMicDelayMs(outcome.micDeviceId),
       reportedLatencySec: outcome.reportedLatencySec,
     });
     const nudgeMs = webNudgeMs({ delayMs: outcome.delayMs, outputLatencyMs: deps.outputLatencyMs(), inputDelayMs });
@@ -183,7 +185,8 @@ export function calibrateMicrophone(
 ): Promise<CalibrationResult> {
   return exclusive(async (): Promise<CalibrationResult> => {
     const rawOutputLatencyMs = deps.rawOutputLatencyMs();
-    if (rawOutputLatencyMs > MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS) return { ok: false, error: "output-untrusted" };
+    // NaN: the browser does not report the output latency
+    if (!(rawOutputLatencyMs <= MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS)) return { ok: false, error: "output-untrusted" };
     const outcome = await measureWithIo(io, opts);
     if (!outcome.ok) return outcome;
     const calibration = micDelayFromCalibration({
@@ -191,7 +194,7 @@ export function calibrateMicrophone(
       outputLatencyMs: rawOutputLatencyMs,
       baseLatencyMs: deps.baseLatencyMs(),
     });
-    if (!calibration.ok) return { ok: false, error: "calibration-range" };
+    if (!calibration.ok || outcome.micDeviceId === null) return { ok: false, error: "calibration-range" };
     saveMicDelayMs(outcome.micDeviceId, calibration.micDelayMs);
     return { ok: true, micDelayMs: calibration.micDelayMs };
   });

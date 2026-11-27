@@ -5,7 +5,9 @@ import {
   GAP_MAX_MS,
   GAP_MIN_MS,
   LEAD_MS,
+  MAX_DELAY_MS,
   MAX_SPREAD_MS,
+  MIN_DELAY_MS,
   MIN_FOUND,
   NEAR_ULTRASONIC,
   NOISE_HALF_MS,
@@ -49,6 +51,7 @@ describe("parameters", () => {
     expect([SWEEP_COUNT, SWEEP_MS, FADE_MS, GAP_MIN_MS, GAP_MAX_MS, LEAD_MS, TAIL_MS]).toEqual([
       8, 50, 5, 350, 550, 300, 100,
     ]);
+    expect([MIN_DELAY_MS, MAX_DELAY_MS]).toEqual([0, 1000]);
     expect([SEARCH_HALF_MS, NOISE_HALF_MS, PEAK_TO_NOISE_MIN, MIN_FOUND, MAX_SPREAD_MS]).toEqual([5, 20, 8, 6, 3]);
   });
 });

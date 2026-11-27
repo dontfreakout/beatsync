@@ -67,7 +67,8 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
         const result = await calibrateMicrophone(
           io,
           {
-            rawOutputLatencyMs: () => (audioContextManager.getContext().outputLatency ?? 0) * 1000,
+            // NaN when the browser does not report it: the calibration is then refused
+            rawOutputLatencyMs: () => (audioContextManager.getContext().outputLatency ?? Number.NaN) * 1000,
             baseLatencyMs: () => (audioContextManager.getContext().baseLatency ?? 0) * 1000,
           },
           opts

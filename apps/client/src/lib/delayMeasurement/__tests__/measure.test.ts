@@ -29,13 +29,14 @@ class FakeIo implements MeasurementIo {
   openError: Error | null = null;
   constructor(
     private rounds: RoundScript[],
-    private reportedLatencySec?: number
+    private reportedLatencySec?: number,
+    private micDeviceId: string | null = MIC
   ) {}
 
   async open() {
     this.calls.push("open");
     if (this.openError) throw this.openError;
-    return { micDeviceId: MIC, reportedLatencySec: this.reportedLatencySec };
+    return { micDeviceId: this.micDeviceId, reportedLatencySec: this.reportedLatencySec };
   }
 
   async runRound(
@@ -109,6 +110,15 @@ describe("measureAndSetNudge", () => {
     const io = new FakeIo([{ kind: "delay", delayMs: 150 }], 0.01);
     const result = await measureAndSetNudge(io, deps(io).deps, options());
     expect(result).toMatchObject({ ok: true, inputSource: "calibrated", nudgeMs: 100 });
+  });
+
+  it("uses no calibrated value when the microphone device is unknown", async () => {
+    saveMicDelayMs("default", 30);
+    const io = new FakeIo([{ kind: "delay", delayMs: 150 }], 0.01, null);
+    const result = await measureAndSetNudge(io, deps(io).deps, options());
+    expect(result).toMatchObject({ ok: true, inputSource: "reported", nudgeMs: 120 });
+    const none = new FakeIo([{ kind: "delay", delayMs: 150 }], undefined, null);
+    expect(await measureAndSetNudge(none, deps(none).deps, options())).toMatchObject({ ok: true, inputSource: "none" });
   });
 
   it("falls back to the audible round only after a not-found round", async () => {
@@ -211,6 +221,21 @@ describe("calibrateMicrophone", () => {
     const saved = loadMicDelayMs(MIC);
     expect(saved).not.toBeNull();
     expect(Math.abs(saved! - 30)).toBeLessThan(0.2);
+  });
+
+  it("refuses a raw output latency that is not a number", async () => {
+    const io = new FakeIo([]);
+    expect(await calibrateMicrophone(io, calDeps(Number.NaN), options())).toEqual({
+      ok: false,
+      error: "output-untrusted",
+    });
+    expect(io.calls).toEqual([]);
+  });
+
+  it("does not save when the microphone device is unknown", async () => {
+    const io = new FakeIo([{ kind: "delay", delayMs: 60 }], undefined, null);
+    expect(await calibrateMicrophone(io, calDeps(20), options())).toEqual({ ok: false, error: "calibration-range" });
+    expect(localStorage.length).toBe(0);
   });
 
   it("rejects an out-of-range result and saves nothing", async () => {

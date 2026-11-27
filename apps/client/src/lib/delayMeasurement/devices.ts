@@ -1,3 +1,29 @@
+type DeviceEntry = Pick<MediaDeviceInfo, "deviceId" | "groupId" | "kind" | "label">;
+
+const ALIASES = ["", "default", "communications"];
+const DEFAULT_LABEL_PREFIX = "Default - ";
+
+/**
+ * The physical microphone behind a getUserMedia track. Chrome reports "default" for the default
+ * input, so the id is resolved to the real entry of the same group. Null when it is ambiguous.
+ */
+export function resolveMicDeviceId(devices: DeviceEntry[], settingsDeviceId: string): string | null {
+  if (!ALIASES.includes(settingsDeviceId)) return settingsDeviceId;
+  const inputs = devices.filter((d) => d.kind === "audioinput");
+  const standard = inputs.find((d) => d.deviceId === "default");
+  if (!standard || standard.groupId === "") return null;
+  const sameGroup = inputs.filter(
+    (d) => !ALIASES.includes(d.deviceId) && d.groupId === standard.groupId
+  );
+  if (sameGroup.length === 1) return sameGroup[0]!.deviceId;
+  if (sameGroup.length === 0) return null;
+  const label = standard.label.startsWith(DEFAULT_LABEL_PREFIX)
+    ? standard.label.slice(DEFAULT_LABEL_PREFIX.length)
+    : standard.label;
+  const byLabel = sameGroup.filter((d) => d.label === label);
+  return byLabel.length === 1 ? byLabel[0]!.deviceId : null;
+}
+
 /**
  * True when the microphone is on the same physical device as the default output
  * (for example a headset). Firefox lists no audiooutput entries: the result is then false.
