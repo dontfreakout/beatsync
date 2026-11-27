@@ -3,6 +3,10 @@
 //! (`apps/client/src/lib/delayMeasurement`).
 
 pub mod correlate;
+pub mod detect;
 pub mod params;
 pub mod player;
+pub mod recording;
 pub mod sweep;
+#[cfg(test)]
+pub(crate) mod synth;
