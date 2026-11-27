@@ -15,7 +15,15 @@ import {
   SWEEP_MS,
   TAIL_MS,
 } from "../params";
-import { makeGapsMs, makeSweep, playOffsetsMs, roundDurationMs, sweepValue } from "../sweep";
+import {
+  makeGapsMs,
+  makeSweep,
+  makeSweepQuadrature,
+  playOffsetsMs,
+  roundDurationMs,
+  sweepQuadratureValue,
+  sweepValue,
+} from "../sweep";
 
 function maxAbs(band: typeof AUDIBLE, fromMs: number, toMs: number): number {
   let max = 0;
@@ -55,6 +63,23 @@ describe("sweep", () => {
   it("has length 2400 at 48 kHz and 2205 at 44.1 kHz", () => {
     expect(makeSweep(AUDIBLE, 48000).length).toBe(2400);
     expect(makeSweep(AUDIBLE, 44100).length).toBe(2205);
+    expect(makeSweepQuadrature(AUDIBLE, 44100).length).toBe(2205);
+  });
+
+  it("has a quadrature with the same envelope and the cos phase", () => {
+    // sin² + cos² = envelope²: 1 between the fades, the raised cosine² in a fade, 0 outside.
+    const fadeAt1Ms = 0.5 * (1 - Math.cos(Math.PI * 0.2));
+    for (const band of [NEAR_ULTRASONIC, AUDIBLE]) {
+      for (const tSec of [0.0123, 0.025, 0.0449]) {
+        expect(sweepValue(band, tSec) ** 2 + sweepQuadratureValue(band, tSec) ** 2).toBeCloseTo(1, 12);
+      }
+      expect(sweepValue(band, 0.001) ** 2 + sweepQuadratureValue(band, 0.001) ** 2).toBeCloseTo(fadeAt1Ms ** 2, 12);
+      for (const tSec of [-0.001, 0.05]) expect(sweepQuadratureValue(band, tSec)).toBe(0);
+    }
+    const t = 0.02;
+    const phase = 2 * Math.PI * (17000 * t + (3000 * t * t) / (2 * 0.05));
+    expect(sweepQuadratureValue(NEAR_ULTRASONIC, t)).toBeCloseTo(Math.cos(phase), 9);
+    expect(makeSweepQuadrature(NEAR_ULTRASONIC, 48000)[960]).toBeCloseTo(Math.cos(phase), 6);
   });
 
   it("fades in over 5 ms", () => {
