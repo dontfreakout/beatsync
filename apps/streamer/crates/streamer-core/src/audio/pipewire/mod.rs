@@ -163,6 +163,7 @@ mod tests {
     use super::playback::{NO_LOCAL_OUTPUT, PLAYBACK_NAME};
     use super::*;
     use crate::audio::{AudioEvent, PlayoutShared};
+    use crate::delay::player::SweepPlayer;
     use crate::dsp::Metronome;
 
     static LOCK: Mutex<()> = Mutex::new(());
@@ -193,6 +194,7 @@ mod tests {
             stream_rx,
             track_rx,
             metronome: Metronome::kick().expect("kick"),
+            sweeps: SweepPlayer::new().0,
             lowpass: true,
             shared: Arc::new(PlayoutShared::default()),
             events,

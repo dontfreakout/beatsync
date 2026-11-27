@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use serde::Serialize;
 
+use crate::delay::player::SweepPlayer;
 use crate::dsp::{LOW_PASS_MAX_HZ, Metronome};
 use crate::playout::PcmBlock;
 
@@ -110,6 +111,9 @@ pub struct PlayoutShared {
     pub lowpass_ramp_s: AtomicU32,
     /// The output adds the metronome kick.
     pub metronome: AtomicBool,
+    /// The output mutes the room audio (slots and kick) with a short ramp. The sweeps of
+    /// the delay measurement still play.
+    pub room_muted: AtomicBool,
     /// Per output slot ([`crate::mixer::Slot`]): flush requests so far, a wrapping count.
     pub flush_requested: [AtomicU32; 2],
     /// Per output slot: the last flush request the output has done.
@@ -136,6 +140,7 @@ impl Default for PlayoutShared {
             lowpass_hz: AtomicU32::new(LOW_PASS_MAX_HZ.to_bits()),
             lowpass_ramp_s: AtomicU32::new(0.0_f32.to_bits()),
             metronome: AtomicBool::new(false),
+            room_muted: AtomicBool::new(false),
             flush_requested: [AtomicU32::new(0), AtomicU32::new(0)],
             flush_done: [AtomicU32::new(0), AtomicU32::new(0)],
             stop_at_ms: [
@@ -174,6 +179,8 @@ pub struct OutputIo {
     /// Blocks of the queue track ([`crate::mixer::Slot::Track`]).
     pub track_rx: rtrb::Consumer<PcmBlock>,
     pub metronome: Metronome,
+    /// The sweeps of the delay measurement, added after the room gain.
+    pub sweeps: SweepPlayer,
     /// The mix goes through the low-pass filter (the app). The CLI plays its local copy
     /// unfiltered.
     pub lowpass: bool,

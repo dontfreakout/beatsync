@@ -2,13 +2,15 @@
 //! blocks (the local copy of this PC's live stream and the room's queue track) are summed and
 //! low-passed (the CLI's output skips the filter); then the metronome kick is added (it skips
 //! the filter), and the gain scales it all. The nudge moves the output time of every slot and
-//! of the kick.
+//! of the kick. A room mute with its own ramp follows the gain. The measurement sweeps are
+//! added last, so the nudge, the filter, the gain and the mute do not touch them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audio::PlayoutShared;
+use crate::delay::player::SweepPlayer;
 use crate::dsp::{LowPass, Metronome};
 use crate::frame::SAMPLE_RATE;
 use crate::gain::GainRamp;
@@ -199,7 +201,10 @@ pub struct Mixer {
     /// `None` for the CLI's output, which plays its local copy unfiltered.
     lowpass: Option<LowPass>,
     metronome: Metronome,
+    sweeps: SweepPlayer,
     gain: GainRamp,
+    /// The room mute: 0 while `room_muted`, which silences the slots and the kick.
+    mute: GainRamp,
     shared: Arc<PlayoutShared>,
     /// The nudge of the last call. A change resyncs both slots.
     nudge_ms: f64,
@@ -214,6 +219,7 @@ impl Mixer {
         stream_rx: rtrb::Consumer<PcmBlock>,
         track_rx: rtrb::Consumer<PcmBlock>,
         metronome: Metronome,
+        sweeps: SweepPlayer,
         shared: Arc<PlayoutShared>,
         lowpass: bool,
     ) -> Self {
@@ -222,7 +228,9 @@ impl Mixer {
             lowpass: lowpass
                 .then(|| LowPass::new(SAMPLE_RATE as f32, load_f32(&shared.lowpass_hz))),
             metronome,
+            sweeps,
             gain: GainRamp::new(load_f32(&shared.gain)),
+            mute: GainRamp::new(mute_target(&shared)),
             nudge_ms: nudge_ms(&shared),
             shared,
             pcm: Box::new([0.0; RENDER_FRAMES * CHANNELS]),
@@ -251,6 +259,8 @@ impl Mixer {
             let lowpass_ramp_s = load_f32(&shared.lowpass_ramp_s);
             lowpass.set_target(lowpass_hz, lowpass_ramp_s);
         }
+        self.mute
+            .set_target(mute_target(shared), MUTE_RAMP_S, SAMPLE_RATE as f32);
         let metronome = shared.metronome.load(Ordering::Relaxed);
         let nudge = nudge_ms(shared);
         if nudge != self.nudge_ms {
@@ -285,8 +295,24 @@ impl Mixer {
                 self.metronome.add(part, part_at);
             }
             self.gain.apply(part, CHANNELS);
+            self.mute.apply(part, CHANNELS);
+            // The sweep skips the nudge, the low-pass, the gain and the mute.
+            let heard_at = heard_at_server_ms + done as f64 * FRAME_MS;
+            self.sweeps.add(part, heard_at, shared);
             done += part.len() / CHANNELS;
         }
+    }
+}
+
+/// Ramp of the room mute, in s.
+const MUTE_RAMP_S: f32 = 0.005;
+
+/// 0 while the room is muted, else 1.
+fn mute_target(shared: &PlayoutShared) -> f32 {
+    if shared.room_muted.load(Ordering::Relaxed) {
+        0.0
+    } else {
+        1.0
     }
 }
 
@@ -303,6 +329,9 @@ fn nudge_ms(shared: &PlayoutShared) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delay::params::Band;
+    use crate::delay::player::{SweepSchedule, SweepTx};
+    use crate::delay::sweep::make_sweep;
     use crate::playout::BLOCK_SAMPLES;
     use std::sync::atomic::AtomicU64;
 
@@ -316,6 +345,7 @@ mod tests {
         stream: rtrb::Producer<PcmBlock>,
         track: rtrb::Producer<PcmBlock>,
         shared: Arc<PlayoutShared>,
+        sweeps: SweepTx,
     }
 
     /// A mixer of the app at full gain with empty rings. Everything else has its default:
@@ -331,12 +361,21 @@ mod tests {
         let (stream, stream_rx) = rtrb::RingBuffer::new(RING);
         let (track, track_rx) = rtrb::RingBuffer::new(RING);
         let metronome = Metronome::kick().unwrap();
-        let mixer = Mixer::new(stream_rx, track_rx, metronome, shared.clone(), lowpass);
+        let (sweep_player, sweeps) = SweepPlayer::new();
+        let mixer = Mixer::new(
+            stream_rx,
+            track_rx,
+            metronome,
+            sweep_player,
+            shared.clone(),
+            lowpass,
+        );
         Rig {
             mixer,
             stream,
             track,
             shared,
+            sweeps,
         }
     }
 
@@ -834,5 +873,154 @@ mod tests {
         assert_eq!(long[2 * 2500], 0.0);
         assert!(peak(parts.iter().copied()) > 0.1);
         assert!(long[..2 * 2500] == parts[..], "the same samples");
+    }
+
+    /// Server time minus CLOCK_MONOTONIC time in the sweep tests, in ms.
+    const MONO_OFFSET_MS: f64 = T0 - 5000.0;
+
+    fn mono_ns(server_ms: f64) -> i64 {
+        ((server_ms - MONO_OFFSET_MS) * 1e6).round() as i64
+    }
+
+    /// Schedules sweeps at the given server times (the other starts are far away) and sets
+    /// the clock offset.
+    fn schedule(r: &mut Rig, band: Band, starts_ms: &[f64]) {
+        store_f64(&r.shared.mono_server_offset_ms, MONO_OFFSET_MS);
+        let mut starts_ns = [mono_ns(T0 + 1e6); 8];
+        for (slot, ms) in starts_ns.iter_mut().zip(starts_ms) {
+            *slot = mono_ns(*ms);
+        }
+        let item = Some(SweepSchedule { band, starts_ns });
+        r.sweeps.lock().unwrap().push(item).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_plays_at_its_start_without_the_nudge() {
+        let mut r = rig();
+        store_f64(&r.shared.nudge_ms, 40.0);
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0]);
+        let out = play(&mut r.mixer, T0, 1024, 3);
+        let first = first_sound(&out, 0).expect("a sweep");
+        assert!(first.abs_diff(480) <= 1, "first frame {first}");
+        assert_eq!(first_sound(&out, 1), Some(first), "both channels");
+        let wave = make_sweep(Band::NearUltrasonic);
+        for (k, w) in wave.iter().enumerate() {
+            let want = w * 0.3;
+            assert!((out[2 * (480 + k)] - want).abs() < 1e-6, "frame {k}");
+        }
+    }
+
+    #[test]
+    fn a_sweep_skips_the_room_gain_and_the_low_pass() {
+        let mut r = rig();
+        store_f32(&r.shared.gain, 0.0);
+        store_f32(&r.shared.lowpass_hz, 500.0);
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0]);
+        let out = play(&mut r.mixer, T0, 1024, 3);
+        let p = peak(out.iter().copied());
+        assert!((p - 0.3).abs() < 0.02, "peak {p}");
+    }
+
+    #[test]
+    fn the_audible_sweep_has_its_own_level() {
+        let mut r = rig();
+        schedule(&mut r, Band::Audible, &[T0 + 10.0]);
+        let out = play(&mut r.mixer, T0, 1024, 3);
+        let p = peak(out.iter().copied());
+        assert!((p - 0.1).abs() < 0.01, "peak {p}");
+    }
+
+    #[test]
+    fn the_mute_silences_the_room_but_not_the_sweep() {
+        let mut r = rig();
+        r.shared.metronome.store(true, Ordering::Relaxed);
+        r.shared.room_muted.store(true, Ordering::Relaxed);
+        let start = BEAT_MS - 5.0;
+        for n in 0..8 {
+            push(&mut r.track, block(start + 20.0 * n as f64, |_| [0.5, 0.5]));
+        }
+        // The sweep starts after the 5 ms ramp and after the kick has begun.
+        schedule(&mut r, Band::NearUltrasonic, &[start + 80.0]);
+        let out = play(&mut r.mixer, start, 1024, 6);
+        let before = peak(out[..2 * 240].iter().copied());
+        assert!(before > 0.05, "the room is heard during the ramp: {before}");
+        let muted = peak(out[2 * 240..2 * 3840].iter().copied());
+        assert!(muted < 1e-6, "the room is silent after the ramp: {muted}");
+        let p = peak(out[2 * 3840..].iter().copied());
+        assert!((p - 0.3).abs() < 0.02, "the sweep keeps its level: {p}");
+    }
+
+    #[test]
+    fn the_room_returns_when_it_is_unmuted() {
+        let mut r = rig();
+        r.shared.room_muted.store(true, Ordering::Relaxed);
+        play(&mut r.mixer, T0, 1024, 1);
+        r.shared.room_muted.store(false, Ordering::Relaxed);
+        let at = T0 + 1024.0 * FRAME_MS;
+        for n in 0..4 {
+            push(&mut r.track, block(at + 20.0 * n as f64, |_| [0.5, 0.5]));
+        }
+        let out = play(&mut r.mixer, at, 1024, 1);
+        assert!((out[2 * 1000] - 0.5).abs() < 1e-3, "{}", out[2 * 1000]);
+    }
+
+    #[test]
+    fn a_sweep_start_is_converted_at_render_time() {
+        let mut r = rig();
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0]);
+        // The clock offset moves after the schedule: the sweep follows the mono time.
+        store_f64(&r.shared.mono_server_offset_ms, MONO_OFFSET_MS + 20.0);
+        let out = play(&mut r.mixer, T0, 1024, 3);
+        let first = first_sound(&out, 0).expect("a sweep");
+        assert!(first.abs_diff(480 + 960) <= 1, "first frame {first}");
+    }
+
+    #[test]
+    fn a_cleared_schedule_plays_no_new_sweep() {
+        let mut r = rig();
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0, T0 + 100.0]);
+        r.sweeps.lock().unwrap().push(None).unwrap();
+        let out = play(&mut r.mixer, T0, 1024, 6);
+        assert_eq!(peak(out.iter().copied()), 0.0);
+    }
+
+    #[test]
+    fn a_new_schedule_replaces_the_old_one() {
+        let mut r = rig();
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0]);
+        schedule(&mut r, Band::Audible, &[T0 + 50.0]);
+        let out = play(&mut r.mixer, T0, 1024, 6);
+        let first = first_sound(&out, 0).expect("a sweep");
+        assert!(first.abs_diff(2400) <= 1, "first frame {first}");
+        let p = peak(out.iter().copied());
+        assert!((p - 0.1).abs() < 0.01, "peak {p}");
+    }
+
+    #[test]
+    fn a_sweep_that_has_started_finishes_after_a_clear() {
+        let mut r = rig();
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0, T0 + 100.0]);
+        let mut out = play(&mut r.mixer, T0, 1024, 1);
+        r.sweeps.lock().unwrap().push(None).unwrap();
+        out.extend(play(&mut r.mixer, T0 + 1024.0 * FRAME_MS, 1024, 5));
+        let wave = make_sweep(Band::NearUltrasonic);
+        for (k, w) in wave.iter().enumerate() {
+            let want = w * 0.3;
+            assert!((out[2 * (480 + k)] - want).abs() < 1e-6, "frame {k}");
+        }
+        assert_eq!(peak(out[2 * (480 + wave.len())..].iter().copied()), 0.0);
+    }
+
+    #[test]
+    fn a_sweep_continues_across_calls() {
+        let mut a = rig();
+        schedule(&mut a, Band::NearUltrasonic, &[T0 + 10.0]);
+        let whole = play(&mut a.mixer, T0, 1024, 4);
+        let mut b = rig();
+        schedule(&mut b, Band::NearUltrasonic, &[T0 + 10.0]);
+        let mut small = play(&mut b.mixer, T0, 300, 14);
+        small.truncate(whole.len());
+        assert!(peak(whole.iter().copied()) > 0.2);
+        assert!(whole == small, "the same samples");
     }
 }

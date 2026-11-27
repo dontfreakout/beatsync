@@ -4,4 +4,5 @@
 
 pub mod correlate;
 pub mod params;
+pub mod player;
 pub mod sweep;

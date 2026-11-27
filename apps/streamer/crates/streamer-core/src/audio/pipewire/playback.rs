@@ -284,6 +284,7 @@ mod tests {
         use crate::audio::pipewire::tests::{lock, nodes, own_links, wait_until};
         use crate::audio::{CapturedChunk, PlayoutShared};
         use crate::clock::{MonoEpochMap, mono_ns};
+        use crate::delay::player::SweepPlayer;
         use crate::dsp::Metronome;
         use crate::mixer::{Mixer, Slot};
         use crate::playout::{BLOCK_SAMPLES, PcmBlock};
@@ -483,7 +484,9 @@ mod tests {
                     let (stream_tx, stream_rx) = rtrb::RingBuffer::new(64);
                     let (track_tx, track_rx) = rtrb::RingBuffer::new(64);
                     let metronome = Metronome::kick().expect("kick");
-                    let mixer = Mixer::new(stream_rx, track_rx, metronome, shared.clone(), true);
+                    let sweeps = SweepPlayer::new().0;
+                    let mixer =
+                        Mixer::new(stream_rx, track_rx, metronome, sweeps, shared.clone(), true);
                     let states = Rc::new(RefCell::new([None, None]));
                     let recorder = |k: usize| {
                         let states = states.clone();

@@ -996,11 +996,19 @@ impl Worker {
             stream_rx,
             track_rx,
             metronome,
+            sweeps,
             lowpass,
             shared,
             events,
         } = io;
-        let mixer = Mixer::new(stream_rx, track_rx, metronome, shared.clone(), lowpass);
+        let mixer = Mixer::new(
+            stream_rx,
+            track_rx,
+            metronome,
+            sweeps,
+            shared.clone(),
+            lowpass,
+        );
         let stream = connect_playback(&self.core, target, mixer, shared, id, on_state)
             .map_err(AudioError::Backend)?;
         self.output = Some(Output { stream, events });

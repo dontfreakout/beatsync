@@ -36,6 +36,7 @@ use crate::config::{Settings, track_cache_dir};
 use crate::connection::{
     ConnEvent, JoinKind, Outgoing, build_ws_url, client_compensation_ms, run_connection,
 };
+use crate::delay::player::{SweepPlayer, SweepTx};
 use crate::dsp::Metronome;
 use crate::encoder::OpusFrameEncoder;
 use crate::engine::{Engine, Input, Output, Phase, Status};
@@ -197,11 +198,13 @@ impl StreamerHandle {
         let (stream_tx, stream_rx) = rtrb::RingBuffer::<PcmBlock>::new(PLAYOUT_RING);
         let (track_tx, track_rx) = rtrb::RingBuffer::<PcmBlock>::new(PLAYOUT_RING);
         let (output_events, output_events_rx) = mpsc::unbounded_channel();
+        let (sweeps, sweep_tx) = SweepPlayer::new();
         let output = Metronome::kick()
             .map(|metronome| OutputIo {
                 stream_rx,
                 track_rx,
                 metronome,
+                sweeps,
                 lowpass: kind == JoinKind::App,
                 shared: shared.clone(),
                 events: output_events,
@@ -254,6 +257,7 @@ impl StreamerHandle {
                 shared: shared.clone(),
                 offset_known: offset_known.clone(),
                 stream_tx: Arc::new(Mutex::new(Some(stream_tx))),
+                sweep_tx,
                 flush_timeout_logged: AtomicBool::new(false),
                 blocks: blocks_tx,
                 notes: notes_tx,
@@ -686,6 +690,9 @@ struct AudioContext {
     offset_known: Arc<AtomicBool>,
     /// The producer of the output's stream slot while no worker has it.
     stream_tx: StreamTx,
+    /// The producer of the sweep schedules of the delay measurement (set by its task).
+    #[allow(dead_code)]
+    sweep_tx: SweepTx,
     /// A flush that timed out was logged.
     flush_timeout_logged: AtomicBool,
     blocks: mpsc::Sender<Input>,
@@ -1487,6 +1494,7 @@ mod tests {
             output.stream_rx,
             output.track_rx,
             output.metronome,
+            output.sweeps,
             shared.clone(),
             output.lowpass,
         );
