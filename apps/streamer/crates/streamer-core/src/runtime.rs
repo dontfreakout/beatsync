@@ -16,6 +16,9 @@
 //!   decodes them and acknowledges the server's load requests; the engine task feeds it the
 //!   room messages. It plays the queue track on this PC: its feeder thread queues the decoded
 //!   track in the output's track slot. At shutdown it ends before the output closes.
+//! - A delay measurement ([`crate::delay::measure`]) runs in its own task. It opens and
+//!   closes its microphone through the audio task; at shutdown it is cancelled and cleans up
+//!   before the output closes.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +39,10 @@ use crate::config::{Settings, track_cache_dir};
 use crate::connection::{
     ConnEvent, JoinKind, Outgoing, build_ws_url, client_compensation_ms, run_connection,
 };
-use crate::delay::player::{SweepPlayer, SweepTx};
+use crate::delay::measure::{
+    MeasureError, MeasureOutcome, MeasureProgress, Measurements, Microphone,
+};
+use crate::delay::player::SweepPlayer;
 use crate::dsp::Metronome;
 use crate::encoder::OpusFrameEncoder;
 use crate::engine::{Engine, Input, Output, Phase, Status};
@@ -59,7 +65,7 @@ const OUTGOING_CAPACITY: usize = 1024;
 const BLOCKS_CAPACITY: usize = 256;
 /// A chunk is one graph quantum (split only above 1024 frames), so the ring is sized for the
 /// smallest quantum: 384 chunks hold 0.5 s even at 64 frames per chunk (about 3 MB).
-const CAPTURE_RING: usize = 384;
+pub(crate) const CAPTURE_RING: usize = 384;
 /// Blocks of 20 ms in each output slot's ring: the largest delay (5 s) plus 1 s, with room to
 /// spare.
 const PLAYOUT_RING: usize = 512;
@@ -83,6 +89,9 @@ const CLOSE_FADE_MAX_AHEAD_MS: f64 = 100.0;
 /// The shutdown fade also waits this long for the output's next cycle, which renders the
 /// ramp (the output asks for 20 ms cycles).
 const CLOSE_FADE_CYCLE_MS: f64 = 25.0;
+/// At shutdown, how long a running delay measurement may take to clean up (unmute the room,
+/// clear its sweeps and close the microphone) before the output fades out.
+const MEASURE_END_WAIT: Duration = Duration::from_secs(2);
 
 /// Server time at which the local copy plays the first frame of a block stamped `stamp_ms`:
 /// the room's delay plus the encoder lookahead (receivers hear the decoded Opus that late).
@@ -100,6 +109,8 @@ pub struct StreamerHandle {
     backend: Arc<dyn AudioBackend>,
     /// `None` when the server URL is invalid (the status message says why).
     task: Option<JoinHandle<()>>,
+    /// The delay measurements; `None` when the server URL is invalid.
+    measurements: Option<Arc<Measurements<AudioMic>>>,
 }
 
 enum Command {
@@ -176,6 +187,7 @@ impl StreamerHandle {
                     tracks,
                     backend,
                     task: None,
+                    measurements: None,
                 };
             }
         };
@@ -250,6 +262,14 @@ impl StreamerHandle {
         let (notes_tx, notes_rx) = mpsc::unbounded_channel();
         tokio::spawn(forward_output_events(output_events_rx, notes_tx.clone()));
         let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let measurements = Arc::new(Measurements::new(
+            AudioMic {
+                audio: audio_tx.downgrade(),
+                backend: backend.clone(),
+            },
+            sweep_tx,
+            shared.clone(),
+        ));
         let audio = tokio::spawn(audio_task(
             audio_rx,
             AudioContext {
@@ -257,7 +277,6 @@ impl StreamerHandle {
                 shared: shared.clone(),
                 offset_known: offset_known.clone(),
                 stream_tx: Arc::new(Mutex::new(Some(stream_tx))),
-                sweep_tx,
                 flush_timeout_logged: AtomicBool::new(false),
                 blocks: blocks_tx,
                 notes: notes_tx,
@@ -286,6 +305,7 @@ impl StreamerHandle {
             active_session_id: None,
             outgoing_dropped: 0,
             shuffle,
+            measurements: measurements.clone(),
         };
         let task = tokio::spawn(engine.run(
             Channels {
@@ -307,6 +327,7 @@ impl StreamerHandle {
             tracks,
             backend,
             task: Some(task),
+            measurements: Some(measurements),
         }
     }
 
@@ -353,6 +374,33 @@ impl StreamerHandle {
         self.commands
             .send(Command::Action(action))
             .map_err(|_| NOT_CONNECTED.to_string())
+    }
+
+    /// Measures the delay of this PC's speakers: mutes the room, plays sweep rounds and
+    /// records them with a microphone (spec: speaker delay measurement). The future owns no
+    /// borrow of the handle, and the measurement goes on when it is dropped. `Busy` while one
+    /// runs. The handle does not change the nudge: the caller saves `nudge_ms` and sets it.
+    pub fn measure_delay(
+        &self,
+        on_progress: impl Fn(MeasureProgress) + Send + Sync + 'static,
+    ) -> impl std::future::Future<Output = MeasureOutcome> + Send + 'static {
+        let measuring = self.measurements.as_ref().map(|m| m.start(on_progress));
+        async move {
+            match measuring {
+                Some(measuring) => measuring.await,
+                // No connection, so no audio task to open the microphone.
+                None => MeasureOutcome::Failed {
+                    error: MeasureError::MicrophoneFailed,
+                },
+            }
+        }
+    }
+
+    /// Cancels the running measurement; it answers `Cancelled`. Does nothing when none runs.
+    pub fn cancel_measure_delay(&self) {
+        if let Some(measurements) = &self.measurements {
+            measurements.cancel();
+        }
     }
 
     pub fn status(&self) -> watch::Receiver<Status> {
@@ -440,6 +488,7 @@ struct EngineTask {
     outgoing_dropped: u64,
     /// The shuffle state, for the queue player.
     shuffle: Arc<AtomicBool>,
+    measurements: Arc<Measurements<AudioMic>>,
 }
 
 impl EngineTask {
@@ -483,6 +532,9 @@ impl EngineTask {
                 _ = remap.tick() => self.remap_clock(),
             }
         }
+        // A running delay measurement unmutes the room, clears its sweeps and closes the
+        // microphone through the audio task, before the output fades out and closes.
+        self.measurements.end(MEASURE_END_WAIT).await;
         // The loader stops its feeder and its loads and clears the cache while the audio
         // stops.
         self.loader_feed = None;
@@ -682,6 +734,53 @@ enum AudioCmd {
     },
     Stop,
     Barrier(oneshot::Sender<()>),
+    /// Opens the delay measurement's microphone; answers its node name.
+    OpenMic {
+        io: AudioIo,
+        reply: oneshot::Sender<Result<String, AudioError>>,
+    },
+    CloseMic {
+        reply: oneshot::Sender<Result<(), AudioError>>,
+    },
+}
+
+/// The delay measurement's microphone calls, through the audio task: they run one after
+/// another with the other backend calls, and the microphone closes before the output.
+struct AudioMic {
+    /// Weak: a running measurement does not keep the audio task alive at shutdown.
+    audio: mpsc::WeakUnboundedSender<AudioCmd>,
+    backend: Arc<dyn AudioBackend>,
+}
+
+impl AudioMic {
+    fn send(&self, command: AudioCmd) -> bool {
+        self.audio
+            .upgrade()
+            .is_some_and(|audio| audio.send(command).is_ok())
+    }
+}
+
+impl Microphone for AudioMic {
+    async fn open(&self, io: AudioIo) -> Result<String, AudioError> {
+        let ended = || AudioError::Backend("The audio task has ended".to_string());
+        let (reply, answer) = oneshot::channel();
+        if !self.send(AudioCmd::OpenMic { io, reply }) {
+            return Err(ended());
+        }
+        answer.await.unwrap_or_else(|_| Err(ended()))
+    }
+
+    async fn close(&self) -> Result<(), AudioError> {
+        let (reply, answer) = oneshot::channel();
+        if self.send(AudioCmd::CloseMic { reply })
+            && let Ok(result) = answer.await
+        {
+            return result;
+        }
+        // The audio task has ended (a shutdown that did not wait this long): close it here.
+        let backend = self.backend.clone();
+        blocking_value(move || backend.close_microphone()).await
+    }
 }
 
 struct AudioContext {
@@ -690,9 +789,6 @@ struct AudioContext {
     offset_known: Arc<AtomicBool>,
     /// The producer of the output's stream slot while no worker has it.
     stream_tx: StreamTx,
-    /// The producer of the sweep schedules of the delay measurement (set by its task).
-    #[allow(dead_code)]
-    sweep_tx: SweepTx,
     /// A flush that timed out was logged.
     flush_timeout_logged: AtomicBool,
     blocks: mpsc::Sender<Input>,
@@ -796,6 +892,14 @@ async fn audio_task(
             AudioCmd::Barrier(done) => {
                 let _ = done.send(());
             }
+            AudioCmd::OpenMic { io, reply } => {
+                let backend = cx.backend.clone();
+                let _ = reply.send(blocking_value(move || backend.open_microphone(io)).await);
+            }
+            AudioCmd::CloseMic { reply } => {
+                let backend = cx.backend.clone();
+                let _ = reply.send(blocking_value(move || backend.close_microphone()).await);
+            }
         }
     }
     // The engine task has ended: never leave the apps routed into the sink.
@@ -833,9 +937,18 @@ async fn fade_out_output(shared: &PlayoutShared) {
 async fn blocking(
     call: impl FnOnce() -> Result<(), AudioError> + Send + 'static,
 ) -> Result<(), String> {
+    blocking_value(call).await.map_err(|e| e.to_string())
+}
+
+/// [`blocking`] for a call that answers a value; a panic becomes [`AudioError::Backend`].
+async fn blocking_value<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, AudioError> + Send + 'static,
+) -> Result<T, AudioError> {
     match tokio::task::spawn_blocking(call).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(e) => Err(format!("Audio backend call failed: {e}")),
+        Ok(result) => result,
+        Err(e) => Err(AudioError::Backend(format!(
+            "Audio backend call failed: {e}"
+        ))),
     }
 }
 
