@@ -17,6 +17,7 @@ export type MeasureError =
   | "cancelled"
   | "busy"
   | "output-untrusted"
+  | "output-unknown"
   | "calibration-range"
   | "mic-unknown";
 
@@ -185,8 +186,9 @@ export function calibrateMicrophone(
 ): Promise<CalibrationResult> {
   return exclusive(async (): Promise<CalibrationResult> => {
     const rawOutputLatencyMs = deps.rawOutputLatencyMs();
-    // NaN: the browser does not report the output latency
-    if (!(rawOutputLatencyMs <= MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS)) return { ok: false, error: "output-untrusted" };
+    // 0, negative or NaN: the browser does not report the output latency (Chrome on Linux reports 0)
+    if (!(rawOutputLatencyMs > 0)) return { ok: false, error: "output-unknown" };
+    if (rawOutputLatencyMs > MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS) return { ok: false, error: "output-untrusted" };
     const outcome = await measureWithIo(io, opts);
     if (!outcome.ok) return outcome;
     const calibration = micDelayFromCalibration({

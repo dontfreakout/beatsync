@@ -227,9 +227,16 @@ describe("calibrateMicrophone", () => {
     const io = new FakeIo([]);
     expect(await calibrateMicrophone(io, calDeps(Number.NaN), options())).toEqual({
       ok: false,
-      error: "output-untrusted",
+      error: "output-unknown",
     });
     expect(io.calls).toEqual([]);
+  });
+
+  it("refuses a reported output latency of 0 and saves nothing", async () => {
+    const io = new FakeIo([]);
+    expect(await calibrateMicrophone(io, calDeps(0), options())).toEqual({ ok: false, error: "output-unknown" });
+    expect(io.calls).toEqual([]);
+    expect(localStorage.length).toBe(0);
   });
 
   it("does not save when the microphone device is unknown", async () => {

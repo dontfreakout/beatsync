@@ -9,6 +9,8 @@ const ERROR_TEXT: Record<MeasureError, string | null> = {
   "mic-on-output": "The microphone is part of the speaker. Use the computer's microphone.",
   "devices-changed": "The audio devices changed. Try again.",
   "output-untrusted": "Switch the output to the computer's speakers or wired speakers first.",
+  "output-unknown":
+    "This browser does not report the output delay. Calibration is not possible here. Use Measure delay without it.",
   "calibration-range": "Calibration failed. Try again.",
   "mic-unknown": "The browser does not show which microphone it uses. Disconnect the other microphones and try again.",
   "audio-off": "Start the audio first.",
