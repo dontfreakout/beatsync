@@ -576,6 +576,7 @@ impl Worker {
                         (
                             SourceNode {
                                 node_name: node_name.to_string(),
+                                has_device: props.get("device.id").is_some(),
                                 device_api: None,
                                 priority_session: props
                                     .get("priority.session")

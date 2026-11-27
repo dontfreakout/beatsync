@@ -13,7 +13,10 @@ const OWN_PREFIX: &str = "beatsync-";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceNode {
     pub node_name: String,
-    /// `device.api` of the node's device; `None` when the node has no device.
+    /// The node has a `device.id` (virtual sources have none).
+    pub has_device: bool,
+    /// `device.api` of the node's device; `None` when the node has no device or the
+    /// device is unknown.
     pub device_api: Option<String>,
     pub priority_session: Option<i64>,
 }
@@ -27,7 +30,11 @@ pub enum MicChoice {
 }
 
 fn usable(source: &SourceNode) -> bool {
-    source.device_api.as_deref() != Some(BLUETOOTH_API) && !source.node_name.starts_with(OWN_PREFIX)
+    // A device with an unknown type could be the Bluetooth speaker: skip it.
+    let device_known = !source.has_device || source.device_api.is_some();
+    device_known
+        && source.device_api.as_deref() != Some(BLUETOOTH_API)
+        && !source.node_name.starts_with(OWN_PREFIX)
 }
 
 /// The default source if it is usable; else the usable source with the highest
@@ -60,6 +67,7 @@ mod tests {
     fn source(name: &str, api: Option<&str>, priority: Option<i64>) -> SourceNode {
         SourceNode {
             node_name: name.to_string(),
+            has_device: api.is_some(),
             device_api: api.map(str::to_string),
             priority_session: priority,
         }
@@ -153,6 +161,26 @@ mod tests {
         assert_eq!(
             choose_microphone(Some("alsa_input.x"), &sources),
             use_node("bluez_input.looks_bluetooth")
+        );
+    }
+
+    #[test]
+    fn source_with_unknown_device_is_skipped() {
+        let unknown = SourceNode {
+            node_name: "alsa_input.unknown".to_string(),
+            has_device: true,
+            device_api: None,
+            priority_session: Some(9000),
+        };
+        let known = source("alsa_input.known", Some("alsa"), Some(1));
+        let sources = [unknown.clone(), known];
+        assert_eq!(
+            choose_microphone(Some("alsa_input.unknown"), &sources),
+            use_node("alsa_input.known")
+        );
+        assert_eq!(
+            choose_microphone(None, &[unknown]),
+            MicChoice::NoUsableMicrophone
         );
     }
 }
