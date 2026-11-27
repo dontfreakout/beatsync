@@ -12,9 +12,7 @@ export function resolveMicDeviceId(devices: DeviceEntry[], settingsDeviceId: str
   const inputs = devices.filter((d) => d.kind === "audioinput");
   const standard = inputs.find((d) => d.deviceId === "default");
   if (!standard || standard.groupId === "") return null;
-  const sameGroup = inputs.filter(
-    (d) => !ALIASES.includes(d.deviceId) && d.groupId === standard.groupId
-  );
+  const sameGroup = inputs.filter((d) => !ALIASES.includes(d.deviceId) && d.groupId === standard.groupId);
   if (sameGroup.length === 1) return sameGroup[0]!.deviceId;
   if (sameGroup.length === 0) return null;
   const label = standard.label.startsWith(DEFAULT_LABEL_PREFIX)

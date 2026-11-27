@@ -16,7 +16,11 @@ interface Message {
   line: string;
   note: string | null;
   round: string | null;
+  /** The nudge a measurement set; the result is hidden once the nudge changes. */
+  nudgeMs?: number;
 }
+
+const DISTANCE_HINT = "Keep the speaker within about 1 m of the computer.";
 
 export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
   const [mode, setMode] = useState<Mode | null>(null);
@@ -25,6 +29,8 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
   const controllerRef = useRef<AbortController | null>(null);
   const mobile = layout === "mobile";
   const running = mode !== null;
+  const nudgeOffsetMs = useGlobalStore((s) => s.nudgeOffsetMs);
+  const visibleMessage = message && message.nudgeMs !== undefined && message.nudgeMs !== nudgeOffsetMs ? null : message;
 
   // Leaving the page aborts a run; the io closes the microphone and unmutes the room.
   useEffect(() => () => controllerRef.current?.abort(), []);
@@ -44,9 +50,9 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
     setMode(next);
     setProgress(0);
     setMessage(null);
-    const io = createWebAudioIo();
-    const opts = { random: Math.random, signal: controller.signal, onProgress: setProgress };
     try {
+      const io = createWebAudioIo();
+      const opts = { random: Math.random, signal: controller.signal, onProgress: setProgress };
       if (next === "measure") {
         const result = await measureAndSetNudge(
           io,
@@ -59,7 +65,14 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
         );
         if (result.ok) {
           const text = resultText(result);
-          setMessage({ tone: "result", line: text.line, note: text.note, round: result.band });
+          setMessage({
+            tone: "result",
+            line: text.line,
+            note: text.note,
+            round: result.band,
+            // The stored value: adding the delta can differ from `result.nudgeMs` by a rounding error
+            nudgeMs: useGlobalStore.getState().nudgeOffsetMs,
+          });
         } else {
           showError(result.error);
         }
@@ -77,6 +90,9 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
           setMessage({ tone: "result", line: calibrationText(result.micDelayMs), note: null, round: null });
         else showError(result.error);
       }
+    } catch (error) {
+      console.error("Delay measurement failed", error);
+      setMessage({ tone: "error", line: "Measurement failed. Try again.", note: null, round: null });
     } finally {
       controllerRef.current = null;
       setMode(null);
@@ -89,6 +105,8 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
     <div className={cn("flex flex-col gap-1", mobile ? "gap-1.5" : "items-start")}>
       <div className={cn("flex items-center", mobile ? "gap-3" : "gap-2")}>
         <button
+          type="button"
+          title={running ? DISTANCE_HINT : undefined}
           className={cn(
             "flex items-center gap-2 font-mono text-neutral-400 transition-colors",
             mobile
@@ -97,11 +115,12 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
           )}
           onClick={() => void run(mode ?? "measure")}
         >
-          <span className={cn("size-2 rounded-full bg-blue-500", running && "animate-pulse")} />
+          <span aria-hidden="true" className={cn("size-2 rounded-full bg-blue-500", running && "animate-pulse")} />
           {label}
         </button>
         {!running && (
           <button
+            type="button"
             className={cn(
               "font-mono text-neutral-500 transition-colors",
               mobile
@@ -114,13 +133,21 @@ export const MeasureDelayButton = ({ layout }: { layout: Layout }) => {
           </button>
         )}
       </div>
-      {message && (
-        <div className={cn("font-mono", mobile ? "px-2 text-xs" : "px-1 text-[10px]")}>
-          <p className={message.tone === "error" ? "text-red-500/70" : "text-neutral-400"}>{message.line}</p>
-          {message.note && <p className="text-neutral-500">{message.note}</p>}
-          {message.round && <p className="text-neutral-600">{message.round}</p>}
-        </div>
-      )}
+      <div role="status" aria-live="polite" className={cn("font-mono", mobile ? "px-2 text-xs" : "px-1 text-[10px]")}>
+        {running ? (
+          <p className="text-neutral-500">{DISTANCE_HINT}</p>
+        ) : (
+          visibleMessage && (
+            <>
+              <p className={visibleMessage.tone === "error" ? "text-red-500/70" : "text-neutral-400"}>
+                {visibleMessage.line}
+              </p>
+              {visibleMessage.note && <p className="text-neutral-500">{visibleMessage.note}</p>}
+              {visibleMessage.round && <p className="text-neutral-600">{visibleMessage.round}</p>}
+            </>
+          )
+        )}
+      </div>
     </div>
   );
 };

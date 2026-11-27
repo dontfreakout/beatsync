@@ -204,6 +204,8 @@ export function createWebAudioIo(): MeasurementIo {
       const sources: AudioBufferSourceNode[] = [];
       const timers: ReturnType<typeof setTimeout>[] = [];
       let settled = false;
+      // Declared before `settle` and `cancel` can run, so they never touch it uninitialized.
+      // eslint-disable-next-line prefer-const
       let poll: ReturnType<typeof setInterval> | undefined;
 
       // All sweeps go through one gain node: a cancel fades it out instead of cutting the sweeps.

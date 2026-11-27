@@ -5,7 +5,6 @@ import { MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS } from "@/lib/outputLatency";
 import { MAX_DELAY_MS, MIN_DELAY_MS, ROUNDS, type SweepBand } from "./params";
 import { makeGapsMs, playOffsetsMs } from "./sweep";
 
-
 export type MeasureError =
   | "insecure"
   | "permission"
