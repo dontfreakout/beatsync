@@ -1012,6 +1012,28 @@ mod tests {
     }
 
     #[test]
+    fn a_finishing_sweep_keeps_its_mono_time_when_the_offset_moves() {
+        // The output renders at the server time of its mono time. An offset change during the
+        // tail of a sweep that finishes after a clear moves the render and the sweep alike:
+        // the tail goes on without a jump.
+        let mut r = rig();
+        schedule(&mut r, Band::NearUltrasonic, &[T0 + 10.0]);
+        let mut out = play(&mut r.mixer, T0, 1024, 1);
+        r.sweeps.lock().unwrap().push(None).unwrap();
+        // This call takes the clear; the sweep finishes.
+        out.extend(play(&mut r.mixer, T0 + 1024.0 * FRAME_MS, 1024, 1));
+        store_f64(&r.shared.mono_server_offset_ms, MONO_OFFSET_MS + 20.0);
+        // The next frame's mono time is now heard 20 ms later in server time.
+        out.extend(play(&mut r.mixer, T0 + 2048.0 * FRAME_MS + 20.0, 1024, 3));
+        let wave = make_sweep(Band::NearUltrasonic);
+        for (k, w) in wave.iter().enumerate() {
+            let want = w * 0.3;
+            assert!((out[2 * (480 + k)] - want).abs() < 1e-6, "frame {k}");
+        }
+        assert_eq!(peak(out[2 * (480 + wave.len())..].iter().copied()), 0.0);
+    }
+
+    #[test]
     fn a_sweep_continues_across_calls() {
         let mut a = rig();
         schedule(&mut a, Band::NearUltrasonic, &[T0 + 10.0]);

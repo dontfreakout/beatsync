@@ -24,11 +24,13 @@ pub struct SweepSchedule {
 /// Use it off the real-time thread only.
 pub type SweepTx = Arc<Mutex<rtrb::Producer<Option<SweepSchedule>>>>;
 
-/// A sweep that has started and plays to its end.
+/// A sweep that has started and plays to its end. Its start stays in CLOCK_MONOTONIC ns
+/// and is converted at every call, like a scheduled one, so an offset change does not move
+/// it against the output.
 #[derive(Clone, Copy)]
 struct Started {
     band: Band,
-    start_frame: i64,
+    start_ns: i64,
 }
 
 /// Adds scheduled sweeps to the output. Lives on the real-time thread.
@@ -97,15 +99,14 @@ impl SweepPlayer {
             // Keep the sweep that is playing at the start of this call.
             if let (Some(old), Some(first)) = (self.schedule, first) {
                 let len = self.waves[index(old.band)].len() as i64;
-                let playing = old
-                    .starts_ns
-                    .iter()
-                    .filter_map(|&ns| Self::start_frame(shared, ns))
-                    .find(|&start| start < first && first < start + len);
-                if let Some(start_frame) = playing {
+                let playing = old.starts_ns.into_iter().find(|&ns| {
+                    Self::start_frame(shared, ns)
+                        .is_some_and(|start| start < first && first < start + len)
+                });
+                if let Some(start_ns) = playing {
                     self.finishing = Some(Started {
                         band: old.band,
-                        start_frame,
+                        start_ns,
                     });
                 }
             }
@@ -115,22 +116,24 @@ impl SweepPlayer {
             return;
         };
         let finishing = self.finishing;
-        if let Some(Started { band, start_frame }) = finishing {
-            let len = self.waves[index(band)].len() as i64;
-            if start_frame + len <= first + frames {
-                self.finishing = None;
+        if let Some(Started { band, start_ns }) = finishing {
+            match Self::start_frame(shared, start_ns) {
+                Some(start) => {
+                    let len = self.waves[index(band)].len() as i64;
+                    if start + len <= first + frames {
+                        self.finishing = None;
+                    }
+                    self.mix(stereo, first, band, start);
+                }
+                None => self.finishing = None,
             }
-            self.mix(stereo, first, band, start_frame);
         }
         if let Some(schedule) = self.schedule {
             for ns in schedule.starts_ns {
-                if let Some(start) = Self::start_frame(shared, ns) {
-                    // A sweep that is also the finishing one is already mixed above.
-                    let same = finishing
-                        .is_some_and(|f| f.band == schedule.band && f.start_frame == start);
-                    if !same {
-                        self.mix(stereo, first, schedule.band, start);
-                    }
+                // A sweep that is also the finishing one is already mixed above.
+                let same = finishing.is_some_and(|f| f.band == schedule.band && f.start_ns == ns);
+                if !same && let Some(start) = Self::start_frame(shared, ns) {
+                    self.mix(stereo, first, schedule.band, start);
                 }
             }
         }
