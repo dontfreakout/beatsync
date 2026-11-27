@@ -906,10 +906,19 @@ mod tests {
         peak_from(&mut mixer, now_ms, 0.05);
         let peak = peak_from(&mut mixer, now_ms + 100.0, 4.5);
         assert!(peak < 1e-6, "no sweep plays after the panic: peak {peak}");
-        // The next measurement may start.
+        // The slot is freed once the close has answered: the next measurement may start.
         backend.fail_mic.store(true, Ordering::Relaxed);
-        let next = outcome(handle.measure_delay(|_| {})).await;
-        assert_eq!(failed(&next), Some(MeasureError::NoMicrophone));
+        let next = tokio::time::timeout(MEASURE_WAIT, async {
+            loop {
+                match failed(&handle.measure_delay(|_| {}).await) {
+                    Some(MeasureError::Busy) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .expect("the slot is freed");
+        assert_eq!(next, Some(MeasureError::NoMicrophone));
         handle.shutdown().await;
     }
 
