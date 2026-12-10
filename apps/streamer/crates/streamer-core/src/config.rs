@@ -198,8 +198,10 @@ mod tests {
         assert_eq!(load_or_create_at(&path).delay_ms, MAX_DELAY_MS);
     }
 
-    fn load_from_json(json: &str) -> Settings {
-        let dir = TempDir::new("load");
+    /// `name` is different in each test: two tests that start in the same nanosecond would
+    /// otherwise share one directory.
+    fn load_from_json(name: &str, json: &str) -> Settings {
+        let dir = TempDir::new(name);
         let path = dir.0.join("config.json");
         std::fs::write(&path, json).unwrap();
         load_or_create_at(&path)
@@ -208,13 +210,16 @@ mod tests {
     #[test]
     fn a_saved_local_offset_becomes_the_nudge() {
         // Local offset +40 ms (later) is nudge -40 ms (web model: positive = earlier).
-        let s = load_from_json(r#"{"localOffsetMs": 40, "clientId": "x"}"#);
+        let s = load_from_json("load-offset", r#"{"localOffsetMs": 40, "clientId": "x"}"#);
         assert_eq!(s.nudge_ms, -40.0);
     }
 
     #[test]
     fn a_saved_nudge_wins_over_a_local_offset() {
-        let s = load_from_json(r#"{"localOffsetMs": 40, "nudgeMs": 10, "clientId": "x"}"#);
+        let s = load_from_json(
+            "load-nudge",
+            r#"{"localOffsetMs": 40, "nudgeMs": 10, "clientId": "x"}"#,
+        );
         assert_eq!(s.nudge_ms, 10.0);
     }
 
