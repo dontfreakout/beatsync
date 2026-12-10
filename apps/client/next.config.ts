@@ -28,8 +28,8 @@ const nextConfig: NextConfig = {
   },
   // This is required to support PostHog trailing slash API requests
   skipTrailingSlashRedirect: true,
-  // Private network ranges let phones on the local network load dev resources
-  allowedDevOrigins: ["local.beatsync.gg", "10.*.*.*", "192.168.*.*"],
+  // Private network ranges and local-certificate hostnames let phones on the local network load dev resources
+  allowedDevOrigins: ["local.beatsync.gg", "*.dontfreakout.eu", "10.*.*.*", "192.168.*.*"],
 };
 
 export default nextConfig;

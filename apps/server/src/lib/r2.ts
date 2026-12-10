@@ -25,6 +25,8 @@ const S3_CONFIG = {
 const r2Client = new S3Client({
   region: "auto",
   endpoint: S3_CONFIG.ENDPOINT,
+  // Path-style URLs (https://host/bucket/key) for S3 servers without per-bucket hostnames, e.g. a local MinIO
+  forcePathStyle: process.env.S3_FORCE_PATH_STYLE === "1",
   credentials: {
     accessKeyId: S3_CONFIG.ACCESS_KEY_ID,
     secretAccessKey: S3_CONFIG.SECRET_ACCESS_KEY,

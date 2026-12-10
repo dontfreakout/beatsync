@@ -117,6 +117,14 @@ S3_ACCESS_KEY_ID=
 S3_SECRET_ACCESS_KEY=
 ```
 
+### Local TLS (optional)
+
+The server serves HTTPS/WSS when `apps/server/certs/cert.pem` and `apps/server/certs/key.pem` exist (`certs` is gitignored and can be a symlink to a shared certificate directory), or when `TLS_CERT_FILE` / `TLS_KEY_FILE` point at the files. Without them it serves plain HTTP. With TLS on, the port answers HTTPS only. The certificate is read at startup; restart the server after a renewal.
+
+The client's `bun run dev:https` (in `apps/client`) serves `next dev` over HTTPS with the same files (`../server/certs`). Set `NEXT_PUBLIC_SERVER_PORT=<server port>` instead of `NEXT_PUBLIC_API_URL` / `NEXT_PUBLIC_WS_URL`: the client then uses the page's own hostname and protocol with that port (`apps/client/src/lib/urls.ts`), so one client works under every hostname of the certificate. An HTTPS page cannot load audio from an HTTP `S3_PUBLIC_URL` (mixed content), so the storage needs HTTPS too.
+
+`S3_FORCE_PATH_STYLE=1` makes the server use path-style S3 URLs (`https://host/bucket/key`). An S3 server on a plain hostname without per-bucket DNS names, for example a local MinIO, needs it.
+
 ## Deployment
 
 - **Docker**: Multi-stage build with `oven/bun:1`. Exposes port 8080. Entry: `bun start`.
