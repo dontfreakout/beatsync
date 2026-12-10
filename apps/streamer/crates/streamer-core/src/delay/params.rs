@@ -1,5 +1,6 @@
-//! Parameters of the delay measurement. They are identical to the web client
-//! (`apps/client/src/lib/delayMeasurement/params.ts`), except the lower delay limit.
+//! Parameters of the delay measurement. The sweeps, the gaps and the limits are identical to
+//! the web client (`apps/client/src/lib/delayMeasurement/params.ts`), except the lower delay
+//! limit. The detector has its own constants (`detect.rs`): it is not the web client's.
 
 /// Number of sweeps in a round.
 pub const SWEEP_COUNT: usize = 8;
@@ -15,16 +16,11 @@ pub const GAP_MAX_MS: f64 = 550.0;
 pub const LEAD_MS: f64 = 300.0;
 /// Capture time after the last possible arrival.
 pub const TAIL_MS: f64 = 100.0;
-/// Lowest delay that the measurement accepts.
-pub const MIN_DELAY_MS: f64 = -20.0;
+/// Lowest delay that the measurement accepts. PipeWire's own estimate of the output delay is
+/// already taken off, and the first arrival of a Bluetooth speaker came up to 10 ms before it.
+pub const MIN_DELAY_MS: f64 = -50.0;
 /// Highest delay that the measurement accepts.
 pub const MAX_DELAY_MS: f64 = 1000.0;
-/// Half width of the fine search window around the coarse arrival.
-pub const SEARCH_HALF_MS: f64 = 5.0;
-/// Half width of the window for the noise level.
-pub const NOISE_HALF_MS: f64 = 20.0;
-/// Smallest peak-to-noise ratio for a found sweep.
-pub const PEAK_TO_NOISE_MIN: f64 = 8.0;
 /// Fewest found sweeps for an accepted round.
 pub const MIN_FOUND: usize = 6;
 /// Largest spread of the arrival times for an accepted round.
@@ -80,11 +76,8 @@ mod tests {
         assert_eq!(GAP_MAX_MS, 550.0);
         assert_eq!(LEAD_MS, 300.0);
         assert_eq!(TAIL_MS, 100.0);
-        assert_eq!(MIN_DELAY_MS, -20.0);
+        assert_eq!(MIN_DELAY_MS, -50.0);
         assert_eq!(MAX_DELAY_MS, 1000.0);
-        assert_eq!(SEARCH_HALF_MS, 5.0);
-        assert_eq!(NOISE_HALF_MS, 20.0);
-        assert_eq!(PEAK_TO_NOISE_MIN, 8.0);
         assert_eq!(MIN_FOUND, 6);
         assert_eq!(MAX_SPREAD_MS, 3.0);
         let near = Band::NearUltrasonic;
