@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use serde::Serialize;
 
+use crate::delay::player::SweepPlayer;
 use crate::dsp::{LOW_PASS_MAX_HZ, Metronome};
 use crate::playout::PcmBlock;
 
 pub mod apps;
+pub mod microphone;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 
@@ -40,6 +42,8 @@ pub enum AudioError {
     Unavailable(String),
     /// `start` while routing is already started.
     AlreadyStarted,
+    /// No microphone that the measurement may use.
+    NoMicrophone,
     /// Any other backend failure.
     Backend(String),
 }
@@ -55,6 +59,9 @@ impl fmt::Display for AudioError {
                 )
             }
             Self::AlreadyStarted => f.write_str("Audio routing is already started"),
+            Self::NoMicrophone => {
+                f.write_str("No microphone found. Connect one that is not the Bluetooth speaker.")
+            }
             Self::Backend(message) => f.write_str(message),
         }
     }
@@ -110,6 +117,9 @@ pub struct PlayoutShared {
     pub lowpass_ramp_s: AtomicU32,
     /// The output adds the metronome kick.
     pub metronome: AtomicBool,
+    /// The output mutes the room audio (slots and kick) with a short ramp. The sweeps of
+    /// the delay measurement still play.
+    pub room_muted: AtomicBool,
     /// Per output slot ([`crate::mixer::Slot`]): flush requests so far, a wrapping count.
     pub flush_requested: [AtomicU32; 2],
     /// Per output slot: the last flush request the output has done.
@@ -136,6 +146,7 @@ impl Default for PlayoutShared {
             lowpass_hz: AtomicU32::new(LOW_PASS_MAX_HZ.to_bits()),
             lowpass_ramp_s: AtomicU32::new(0.0_f32.to_bits()),
             metronome: AtomicBool::new(false),
+            room_muted: AtomicBool::new(false),
             flush_requested: [AtomicU32::new(0), AtomicU32::new(0)],
             flush_done: [AtomicU32::new(0), AtomicU32::new(0)],
             stop_at_ms: [
@@ -174,6 +185,8 @@ pub struct OutputIo {
     /// Blocks of the queue track ([`crate::mixer::Slot::Track`]).
     pub track_rx: rtrb::Consumer<PcmBlock>,
     pub metronome: Metronome,
+    /// The sweeps of the delay measurement, added after the room gain.
+    pub sweeps: SweepPlayer,
     /// The mix goes through the low-pass filter (the app). The CLI plays its local copy
     /// unfiltered.
     pub lowpass: bool,
@@ -204,6 +217,13 @@ pub trait AudioBackend: Send + Sync {
     fn open_output(&self, io: OutputIo) -> Result<(), AudioError>;
     /// Closes the output; does nothing when none is open.
     fn close_output(&self) -> Result<(), AudioError>;
+    /// Opens the microphone ([`microphone::choose_microphone`]) and captures it into
+    /// `io.capture_tx`; returns the `node.name` it captures. An open microphone is closed
+    /// first. Fails with [`AudioError::NoMicrophone`] when no source may be used. A failure
+    /// after the answer arrives as [`AudioEvent::Failed`] on `io.events` and closes it.
+    fn open_microphone(&self, io: AudioIo) -> Result<String, AudioError>;
+    /// Closes the microphone; does nothing when none is open.
+    fn close_microphone(&self) -> Result<(), AudioError>;
 }
 
 #[cfg(test)]

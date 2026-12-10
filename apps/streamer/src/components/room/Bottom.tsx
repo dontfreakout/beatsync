@@ -19,12 +19,16 @@ export function Bottom() {
 
   return (
     <motion.div className="relative z-10 flex-shrink-0 border-t border-neutral-800/50 bg-neutral-900/10 p-4 shadow-[0_-5px_15px_rgba(0,0,0,0.1)] backdrop-blur-lg">
-      <div className="mx-auto flex max-w-7xl items-center justify-between">
-        <div className="absolute left-6">
+      {/* The side blocks are grid items, not absolute boxes: the bar then grows with them (the
+          status lines of a delay measurement pushed the metronome button out of the window). The
+          side columns ignore the width of their content, so a wide block still lies over the
+          player's margin and does not squeeze the player. */}
+      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,48rem)_minmax(0,1fr)] items-center">
+        <div className="relative z-10 w-max justify-self-start pl-2">
           <NudgeControl />
         </div>
-        <div className="mx-auto max-w-3xl flex-1">{live ? <LiveBar /> : <Player />}</div>
-        <div className="absolute right-6">
+        <div className="min-w-0">{live ? <LiveBar /> : <Player />}</div>
+        <div className="relative z-10 w-max justify-self-end pr-2">
           <GlobalVolumeControl />
         </div>
       </div>

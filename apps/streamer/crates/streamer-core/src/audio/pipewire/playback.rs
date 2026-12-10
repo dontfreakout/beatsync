@@ -42,13 +42,19 @@ pub(super) fn local_copy_allowed(default_audio_sink: Option<&str>, own_pid: u32)
     let Some(value) = default_audio_sink else {
         return true;
     };
-    let json: Option<serde_json::Value> = serde_json::from_str(value).ok();
-    let name = json
-        .as_ref()
-        .and_then(|v| v.get("name"))
-        .and_then(|n| n.as_str())
-        .unwrap_or(value);
-    !is_own_sink(name, own_pid)
+    !is_own_sink(default_node_name(value), own_pid)
+}
+
+/// The `node.name` in a `default.audio.*` metadata value: `{"name":"x"}` gives `x`, any
+/// other string stays as it is.
+pub(super) fn default_node_name(value: &str) -> &str {
+    #[derive(serde::Deserialize)]
+    struct Named<'a> {
+        #[serde(borrow)]
+        name: &'a str,
+    }
+    // A name with JSON escapes cannot be borrowed; such a value stays raw. Node names have none.
+    serde_json::from_str::<Named>(value).map_or(value, |n| n.name)
 }
 
 fn playback_properties(target: Option<&str>) -> PropertiesBox {
@@ -195,6 +201,13 @@ mod tests {
     const MS: i64 = 1_000_000;
 
     #[test]
+    fn default_node_name_reads_the_json_name_or_keeps_the_raw_string() {
+        assert_eq!(default_node_name(r#"{"name":"x"}"#), "x");
+        assert_eq!(default_node_name("plain.name"), "plain.name");
+        assert_eq!(default_node_name(r#"{"other":"x"}"#), r#"{"other":"x"}"#);
+    }
+
+    #[test]
     fn only_a_pinned_output_refuses_other_targets() {
         ::pipewire::init();
         let pinned = playback_properties(Some("beatsync-test-out"));
@@ -284,6 +297,7 @@ mod tests {
         use crate::audio::pipewire::tests::{lock, nodes, own_links, wait_until};
         use crate::audio::{CapturedChunk, PlayoutShared};
         use crate::clock::{MonoEpochMap, mono_ns};
+        use crate::delay::player::SweepPlayer;
         use crate::dsp::Metronome;
         use crate::mixer::{Mixer, Slot};
         use crate::playout::{BLOCK_SAMPLES, PcmBlock};
@@ -483,7 +497,9 @@ mod tests {
                     let (stream_tx, stream_rx) = rtrb::RingBuffer::new(64);
                     let (track_tx, track_rx) = rtrb::RingBuffer::new(64);
                     let metronome = Metronome::kick().expect("kick");
-                    let mixer = Mixer::new(stream_rx, track_rx, metronome, shared.clone(), true);
+                    let sweeps = SweepPlayer::new().0;
+                    let mixer =
+                        Mixer::new(stream_rx, track_rx, metronome, sweeps, shared.clone(), true);
                     let states = Rc::new(RefCell::new([None, None]));
                     let recorder = |k: usize| {
                         let states = states.clone();

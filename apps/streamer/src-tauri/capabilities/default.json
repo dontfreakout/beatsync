@@ -12,6 +12,8 @@
     "allow-leave-room",
     "allow-set-nudge",
     "allow-set-shuffle",
+    "allow-measure-delay",
+    "allow-cancel-measure-delay",
     "allow-send-action",
     "allow-upload-audio",
     "allow-list-apps",

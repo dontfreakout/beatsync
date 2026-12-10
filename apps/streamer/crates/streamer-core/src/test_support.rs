@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 pub(crate) struct FakeBackend {
     calls: std::sync::Mutex<Vec<&'static str>>,
     io: std::sync::Mutex<Option<AudioIo>>,
+    mic: std::sync::Mutex<Option<AudioIo>>,
+    /// Makes `open_microphone` fail with [`AudioError::NoMicrophone`].
+    pub(crate) fail_mic: std::sync::atomic::AtomicBool,
     output: std::sync::Mutex<Option<OutputIo>>,
     /// Whether the track slot's producer was gone when the output closed.
     track_producer_gone_at_close: std::sync::Mutex<Option<bool>>,
@@ -45,6 +48,11 @@ impl FakeBackend {
     /// The ends of the running audio session, for a test that plays the capture.
     pub(crate) fn take_io(&self) -> Option<AudioIo> {
         self.io.lock().unwrap().take()
+    }
+
+    /// The ends of the open microphone, for a test that plays the capture.
+    pub(crate) fn take_mic(&self) -> Option<AudioIo> {
+        self.mic.lock().unwrap().take()
     }
 
     /// The ends of the open output, for a test that plays the output.
@@ -107,6 +115,21 @@ impl AudioBackend for FakeBackend {
     fn open_output(&self, io: OutputIo) -> Result<(), AudioError> {
         self.record("open_output");
         *self.output.lock().unwrap() = Some(io);
+        Ok(())
+    }
+
+    fn open_microphone(&self, io: AudioIo) -> Result<String, AudioError> {
+        self.record("open_microphone");
+        if self.fail_mic.load(Ordering::Relaxed) {
+            return Err(AudioError::NoMicrophone);
+        }
+        *self.mic.lock().unwrap() = Some(io);
+        Ok("fake-mic".to_string())
+    }
+
+    fn close_microphone(&self) -> Result<(), AudioError> {
+        self.record("close_microphone");
+        self.mic.lock().unwrap().take();
         Ok(())
     }
 
@@ -281,4 +304,37 @@ pub(crate) async fn connect_app(
     cache: &TempDir,
 ) -> StreamerHandle {
     StreamerHandle::connect_in(settings, backend, JoinKind::App, room_feed, cache.0.clone()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::AudioBackend;
+
+    fn mic_io() -> AudioIo {
+        let (capture_tx, _rx) = rtrb::RingBuffer::new(1);
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        AudioIo {
+            capture_tx,
+            shared: Arc::new(PlayoutShared::default()),
+            events,
+        }
+    }
+
+    #[test]
+    fn the_fake_records_the_microphone_calls_and_can_find_none() {
+        let backend = FakeBackend::default();
+        assert_eq!(backend.open_microphone(mic_io()).unwrap(), "fake-mic");
+        assert!(backend.take_mic().is_some());
+        backend.close_microphone().unwrap();
+        backend.fail_mic.store(true, Ordering::Relaxed);
+        assert_eq!(
+            backend.open_microphone(mic_io()).unwrap_err(),
+            AudioError::NoMicrophone
+        );
+        assert_eq!(
+            backend.calls(),
+            ["open_microphone", "close_microphone", "open_microphone"]
+        );
+    }
 }

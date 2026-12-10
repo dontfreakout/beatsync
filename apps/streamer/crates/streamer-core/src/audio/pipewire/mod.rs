@@ -10,6 +10,7 @@ use super::{AppInfo, AudioBackend, AudioError, AudioIo, OutputIo};
 
 mod capture;
 mod media;
+mod microphone;
 mod playback;
 mod routing;
 mod thread;
@@ -117,6 +118,18 @@ impl AudioBackend for PipeWireBackend {
     fn close_output(&self) -> Result<(), AudioError> {
         self.call(Command::CloseOutput)
     }
+
+    fn open_microphone(&self, io: AudioIo) -> Result<String, AudioError> {
+        self.call(|reply| Command::OpenMicrophone {
+            io,
+            target: None,
+            reply,
+        })
+    }
+
+    fn close_microphone(&self) -> Result<(), AudioError> {
+        self.call(Command::CloseMicrophone)
+    }
 }
 
 impl Drop for PipeWireBackend {
@@ -144,26 +157,38 @@ mod tests {
     //! PipeWire 1.0.5 and WirePlumber 0.4.17.
     //!
     //! They need PipeWire 1.0+, WirePlumber 0.4.17+ and `pw-cat`, `pw-dump`, `pw-link`,
-    //! `pw-metadata`, `pw-cli`. They touch only what they create: their own sinks, the
-    //! streamer's capture and output streams (the output plays silence to a test sink of its
-    //! own: its rings stay empty, its gain is 0 and the metronome is off), and `pw-cat`
-    //! streams that play silence (zeros). Other streams and the default devices stay
-    //! as they are. The tests run one at a time (`LOCK`), and every child process is killed on
-    //! exit, also when a test fails.
+    //! `pw-metadata`, `pw-cli`, `pw-loopback`. They touch only what they create: their own
+    //! sinks, the streamer's capture, microphone and output streams (the output plays silence
+    //! to a test sink of its own: its rings stay empty, its gain is 0 and the metronome is off;
+    //! only the delay measurement test plays sweeps, and only to its test sink), `pw-cat`
+    //! streams that play silence (zeros), and a `pw-loopback` that turns the monitor of a test
+    //! sink into a virtual source. Other streams and the default devices stay as they are.
+    //! The tests run one at a time (`LOCK`), and every child process is killed on exit, also
+    //! when a test fails.
 
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::process::{Child, Command as Process, Stdio};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, MutexGuard};
 
     use serde_json::Value;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::capture::CAPTURE_NAME;
+    use super::microphone::MICROPHONE_NAME;
     use super::playback::{NO_LOCAL_OUTPUT, PLAYBACK_NAME};
     use super::*;
-    use crate::audio::{AudioEvent, PlayoutShared};
+    use crate::audio::{AudioEvent, CapturedChunk, PlayoutShared};
+    use crate::clock::mono_ns;
+    use crate::delay::detect::{RoundInput, RoundResult, detect_round};
+    use crate::delay::params::{Band, LEAD_MS, MAX_DELAY_MS, MIN_DELAY_MS};
+    use crate::delay::player::{SweepPlayer, SweepSchedule, SweepTx};
+    use crate::delay::recording::MicRecording;
+    use crate::delay::sweep::{make_gaps_ms, play_offsets_ms, round_duration_ms};
     use crate::dsp::Metronome;
+    use crate::frame::SAMPLE_RATE;
+    use crate::runtime::CAPTURE_RING;
 
     static LOCK: Mutex<()> = Mutex::new(());
     /// Set for the child process of `sink_disappears_when_the_owning_connection_closes`.
@@ -193,11 +218,22 @@ mod tests {
             stream_rx,
             track_rx,
             metronome: Metronome::kick().expect("kick"),
+            sweeps: SweepPlayer::new().0,
             lowpass: true,
             shared: Arc::new(PlayoutShared::default()),
             events,
         };
         (io, events_rx)
+    }
+
+    /// The ends of an output that plays only the delay measurement's sweeps: empty rings,
+    /// gain 1, no metronome. Also answers the producer of its sweep ring.
+    fn sweep_output() -> (OutputIo, SweepTx, UnboundedReceiver<AudioEvent>) {
+        let (mut io, events) = test_output();
+        let (player, sweeps) = SweepPlayer::new();
+        io.sweeps = player;
+        io.shared.gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        (io, sweeps, events)
     }
 
     /// Creates a null sink on the backend's connection, so it goes away with the backend,
@@ -220,6 +256,13 @@ mod tests {
     /// plays there.
     fn open_test_output(backend: &PipeWireBackend, sink: &str) -> UnboundedReceiver<AudioEvent> {
         let (io, events) = test_output();
+        open_output_to(backend, sink, io);
+        events
+    }
+
+    /// Opens the output of `io` pinned to `sink`, never to a real device, and waits until it
+    /// plays there.
+    fn open_output_to(backend: &PipeWireBackend, sink: &str, io: OutputIo) {
         let opened = backend.call(|reply| Command::OpenOutput {
             io,
             target: Some(sink.to_string()),
@@ -231,7 +274,6 @@ mod tests {
             "the output plays to the test sink only: {:?}",
             own_links(PLAYBACK_NAME)
         );
-        events
     }
 
     /// Kills and reaps the child when dropped.
@@ -412,13 +454,23 @@ mod tests {
 
     /// Ports that the output ports of node `name` link to, per `pw-link -l`.
     pub(super) fn links_from(name: &str) -> Vec<String> {
+        port_links(name, "|-> ")
+    }
+
+    /// Ports that link into the input ports of node `name`, per `pw-link -l`.
+    fn links_into(name: &str) -> Vec<String> {
+        port_links(name, "|<- ")
+    }
+
+    /// The far ports of the `pw-link -l` lines with `arrow` under the ports of node `name`.
+    fn port_links(name: &str, arrow: &str) -> Vec<String> {
         let prefix = format!("{name}:");
         let mut links = Vec::new();
         let mut in_node = false;
         for line in output("pw-link", &["-l"]).lines() {
             if !line.starts_with(char::is_whitespace) {
                 in_node = line.starts_with(&prefix);
-            } else if in_node && let Some(port) = line.trim().strip_prefix("|-> ") {
+            } else if in_node && let Some(port) = line.trim().strip_prefix(arrow) {
                 links.push(port.to_string());
             }
         }
@@ -1417,5 +1469,186 @@ mod tests {
                 .is_some_and(|l| l.contains(&format!("value:'{other_id}'")))
         );
         assert_eq!(metadata_line(id, "target.object"), None);
+    }
+
+    /// Starts `pw-loopback` with `-l 20 -d <delay_s>`: it captures the monitor of `sink` and
+    /// plays it `delay_s` seconds later as the virtual source `name` (an `Audio/Source` node).
+    /// `-l` requests a latency, so runs with different delays compare. Returns once the source
+    /// is in the registry and the loopback's capture side (`input.<name>`) reads the monitor
+    /// of `sink` and nothing else.
+    fn delayed_source(sink: &str, name: &str, delay_s: &str) -> ChildGuard {
+        let capture = format!(
+            "{{ stream.capture.sink = true target.object = \"{sink}\" node.dont-reconnect = true }}"
+        );
+        let playback = format!("{{ media.class = Audio/Source node.name = \"{name}\" }}");
+        let child = Process::new("pw-loopback")
+            .args(["-n", name, "-l", "20", "-d", delay_s])
+            .args(["-i", &capture, "-o", &playback])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pw-loopback");
+        let guard = ChildGuard(child);
+        let input = format!("input.{name}");
+        let monitor = format!("{sink}:");
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let links = links_into(&input);
+                node_id(name).is_some()
+                    && !links.is_empty()
+                    && links.iter().all(|port| port.starts_with(&monitor))
+            }),
+            "the loopback reads the test sink only: {:?}",
+            links_into(&input)
+        );
+        guard
+    }
+
+    /// Plays one near-ultrasonic round as the measurement does (`delay::measure`): the
+    /// schedule goes into `sweeps`, the chunks of `mic` go into a [`MicRecording`] until the
+    /// round ends, and the detector finds the delay.
+    fn sweep_round(sweeps: &SweepTx, mic: &mut rtrb::Consumer<CapturedChunk>) -> RoundResult {
+        let band = Band::NearUltrasonic;
+        // Fixed gaps (golden-ratio steps through 350…550 ms).
+        let mut step = 0.0_f64;
+        let gaps = make_gaps_ms(&mut || {
+            step += 1.0;
+            (step * 0.618_033_988_75).fract()
+        });
+        let offsets = play_offsets_ms(&gaps);
+        let ns = |ms: f64| (ms * 1e6).round() as i64;
+        let start_ns = mono_ns();
+        let play_ns = std::array::from_fn(|n| start_ns + ns(LEAD_MS + offsets[n]));
+        let end_ns = start_ns + ns(round_duration_ms(&gaps));
+        let schedule = SweepSchedule {
+            band,
+            starts_ns: play_ns,
+        };
+        let pushed = sweeps.lock().unwrap().push(Some(schedule));
+        pushed.expect("the output takes the sweeps");
+        let mut recording = MicRecording::new();
+        loop {
+            while let Ok(chunk) = mic.pop() {
+                // A chunk that ended before the round is older audio.
+                let frames_ns = chunk.frames as i64 * 1_000_000_000 / i64::from(SAMPLE_RATE);
+                if chunk.mono_ns_first_frame + frames_ns > start_ns {
+                    recording.push(&chunk);
+                }
+            }
+            if mono_ns() >= end_ns {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cleared = sweeps.lock().unwrap().push(None);
+        cleared.expect("the output clears the sweeps");
+        detect_round(&RoundInput {
+            recording: recording.samples(),
+            start_ns: recording.start_ns().expect("the microphone recorded"),
+            band,
+            play_ns,
+        })
+    }
+
+    /// The delay that one round finds through a `pw-loopback` with `-d <delay_s>` (see
+    /// [`delayed_source`]), with the microphone pinned to the loopback's source.
+    fn loopback_delay_ms(
+        backend: &PipeWireBackend,
+        sink: &str,
+        sweeps: &SweepTx,
+        delay_s: &str,
+    ) -> f64 {
+        let name = format!("beatsync-test-{}-mic", std::process::id());
+        let loopback = delayed_source(sink, &name, delay_s);
+        let (capture_tx, mut mic) = rtrb::RingBuffer::new(CAPTURE_RING);
+        let (events, mut mic_events) = unbounded_channel();
+        let shared = Arc::new(PlayoutShared::default());
+        let io = AudioIo {
+            capture_tx,
+            shared: shared.clone(),
+            events,
+        };
+        let opened = backend.call(|reply| Command::OpenMicrophone {
+            io,
+            target: Some(name.clone()),
+            reply,
+        });
+        assert_eq!(opened.expect("open the microphone"), name);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let sources = own_sources(MICROPHONE_NAME);
+                !sources.is_empty() && sources.iter().all(|source| *source == name)
+            }),
+            "the microphone records the loopback's source only: {:?}",
+            own_sources(MICROPHONE_NAME)
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || !mic.is_empty()),
+            "the microphone delivers chunks"
+        );
+        // The loopback sets its ring delay again when a latency changes (as when the
+        // microphone links); let that pass before the round.
+        std::thread::sleep(Duration::from_millis(500));
+        let result = sweep_round(sweeps, &mut mic);
+        backend.close_microphone().expect("close the microphone");
+        assert!(
+            mic_events.try_recv().is_err(),
+            "the microphone did not fail"
+        );
+        drop(loopback);
+        assert!(
+            wait_until(Duration::from_secs(3), || node_id(&name).is_none()),
+            "the loopback's source is gone"
+        );
+        let dropped = shared.capture_dropped.load(Ordering::Relaxed);
+        eprintln!("pw-loopback -d {delay_s}: {result:?}, {dropped} chunks dropped");
+        match result {
+            RoundResult::Accepted { delay_ms, .. } => delay_ms,
+            other => panic!("-d {delay_s}: the round is not accepted: {other:?}"),
+        }
+    }
+
+    /// The delay measurement against a known delay. The output plays the sweeps into a test
+    /// sink, `pw-loopback` plays the sink's monitor 50 ms and then 250 ms later as a virtual
+    /// source, and the microphone records that source. The two delays differ by 200 ms.
+    /// pw-loopback makes the total path delay equal to `-d` (it subtracts the latencies it
+    /// knows), so each delay must also be its `-d` value within 5 ms: this absolute check
+    /// enforces the microphone's stamp rule ([`microphone::source_buffer_starts`]), because a
+    /// rule that is one cycle wrong moves both delays by one quantum (20 ms at `-l 20`), which
+    /// the difference cancels. Measured on PipeWire 1.0.5 and 1.6.11: the loopback reports no
+    /// latency, and each delay is its `-d` value within 0.01 ms. A source that reports a
+    /// latency (an ALSA microphone) takes the other branch of the rule
+    /// ([`microphone::source_newest_start_ns`]); only a real device shows that one.
+    #[test]
+    #[ignore = "needs a live PipeWire session"]
+    fn measurement_sees_a_loopback_delay() {
+        let _lock = lock();
+        let backend = PipeWireBackend::new().expect("backend");
+        let sink = test_sink(&backend);
+        let (io, sweeps, mut output_events) = sweep_output();
+        // Pinned to the test sink before a sweep is scheduled: nothing is heard.
+        open_output_to(&backend, &sink, io);
+        let short = loopback_delay_ms(&backend, &sink, &sweeps, "0.05");
+        let long = loopback_delay_ms(&backend, &sink, &sweeps, "0.25");
+        eprintln!("measured delays: -d 0.05 gives {short:.2} ms, -d 0.25 gives {long:.2} ms");
+        for (delay, expected) in [(short, 50.0), (long, 250.0)] {
+            assert!(
+                (MIN_DELAY_MS..=MAX_DELAY_MS).contains(&delay),
+                "{delay} ms is outside the delay range"
+            );
+            assert!(
+                (delay - expected).abs() <= 5.0,
+                "{delay:.2} ms is not the loopback delay of {expected} ms: \
+                 the microphone's stamp rule is wrong"
+            );
+        }
+        let difference = long - short;
+        assert!(
+            (difference - 200.0).abs() <= 1.0,
+            "the delays differ by {difference:.2} ms, not by 200 ms"
+        );
+        backend.close_output().expect("close_output");
+        assert!(output_events.try_recv().is_err(), "no output failure");
     }
 }

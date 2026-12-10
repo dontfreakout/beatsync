@@ -7,6 +7,8 @@ const COMMANDS: &[&str] = &[
     "leave_room",
     "set_nudge",
     "set_shuffle",
+    "measure_delay",
+    "cancel_measure_delay",
     "send_action",
     "upload_audio",
     "list_apps",
