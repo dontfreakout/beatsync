@@ -37,6 +37,7 @@ import {
 } from "@beatsync/shared";
 import { Mutex } from "async-mutex";
 import { toast } from "sonner";
+import { MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS } from "@/lib/outputLatency";
 import { useLiveStreamStore } from "@/store/liveStream";
 import { create } from "zustand";
 
@@ -327,7 +328,7 @@ const getSocket = (state: GlobalState) => {
   };
 };
 
-export const MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS = 100;
+export { MAX_TRUSTWORTHY_OUTPUT_LATENCY_MS };
 
 /**
  * Read the browser's outputLatency, filtering out garbage values (e.g. Bluetooth reporting 648ms).
