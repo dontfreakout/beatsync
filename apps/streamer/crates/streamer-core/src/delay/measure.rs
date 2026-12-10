@@ -29,11 +29,42 @@ const DRAIN_INTERVAL_NS: i64 = 100_000_000;
 const FIRST_CHUNK_WAIT: Duration = Duration::from_secs(2);
 /// How often the wait for the first chunk looks into the microphone ring.
 const FIRST_CHUNK_POLL: Duration = Duration::from_millis(5);
+/// Two accepted rounds in a row must agree this well; the result is their mean. Device test,
+/// 2026-12-10: the rounds of a settled Bluetooth speaker were 0.5 ms apart and sometimes more
+/// than 1 ms (a third round then decides), and a speaker that had played for 45 s still gave
+/// rounds 1.2 ms apart with a delay 2.7 ms above its settled value.
+const STABLE_MS: f64 = 1.0;
+
+/// The waits of a measurement. A Bluetooth speaker changes its delay by 1 to 2 ms each second
+/// for about a minute after its stream starts, so a single round can be accepted with a delay
+/// that is several ms off, and rounds in that time often fail.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// Wait after the microphone delivers audio: opening it gives a loud pop of almost 1 s.
+    pub mic_settle: Duration,
+    /// A round that finds nothing is repeated while the connection (and with it the output)
+    /// is younger than this: the speaker may still settle. Later it ends the measurement.
+    pub settle_window: Duration,
+    /// No new round starts after this time; the measurement then fails.
+    pub time_limit: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            mic_settle: Duration::from_secs(1),
+            settle_window: Duration::from_secs(90),
+            time_limit: Duration::from_secs(90),
+        }
+    }
+}
 
 /// How far the current round is. The window shows "Measuring {played}/{of}".
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeasureProgress {
+    /// The number of this round in the measurement, from 1.
+    pub round: u8,
     pub band: Band,
     /// Sweeps of this round whose start time has passed.
     pub played: u8,
@@ -52,7 +83,8 @@ pub enum MeasureError {
     MicrophoneFailed,
     /// No round found the sweeps.
     NotFound,
-    /// The arrival times of a round differ too much.
+    /// The arrival times differ too much, inside a round or from round to round, until the
+    /// time limit.
     Spread,
     /// Cancelled, or the room was left.
     Cancelled,
@@ -69,6 +101,10 @@ pub enum MeasureOutcome {
         band: Band,
         /// The new nudge: the delay rounded to whole ms.
         nudge_ms: f64,
+        /// The output delay that PipeWire reports. The output plays every sound that much
+        /// early already, so `delay_ms` is only what is left: the speaker's whole delay is
+        /// the sum (about 145 ms + 5 ms for a Bluetooth speaker).
+        output_ms: f64,
     },
     #[serde(rename_all = "camelCase")]
     Failed { error: MeasureError },
@@ -93,6 +129,20 @@ pub(crate) struct Measurements<M> {
     /// The cancel sender of the last measurement. It is closed (its receiver gone) when that
     /// measurement has cleaned up.
     running: Mutex<Option<watch::Sender<bool>>>,
+    /// When the connection started; the output opens with it.
+    created: Instant,
+    limits: Mutex<Limits>,
+}
+
+/// What the rounds of one attempt gave.
+enum Attempt {
+    Accepted {
+        delay_ms: f64,
+        spread_ms: f64,
+        band: Band,
+    },
+    Spread,
+    NotFound,
 }
 
 impl<M: Microphone> Measurements<M> {
@@ -104,7 +154,14 @@ impl<M: Microphone> Measurements<M> {
             shared,
             runtime: tokio::runtime::Handle::current(),
             running: Mutex::new(None),
+            created: Instant::now(),
+            limits: Mutex::new(Limits::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits(&self, limits: Limits) {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     /// Starts a measurement in its own task, or answers `Busy` when one runs. The
@@ -223,13 +280,12 @@ impl<M: Microphone> Measurements<M> {
             rx: capture_rx,
             events: events_rx,
         };
+        let limits = *self.limits.lock().unwrap_or_else(PoisonError::into_inner);
         // A microphone that delivers nothing would give two silent rounds and "not found".
         mic.first_chunk(cancel).await?;
         self.shared.room_muted.store(true, Ordering::Relaxed);
-        let mut random = XorShift64::seeded();
-        let result = self
-            .rounds(&mut mic, &mut random, cancel, on_progress)
-            .await;
+        mic.settle(limits.mic_settle, cancel).await?;
+        let result = self.attempts(&mut mic, limits, cancel, on_progress).await;
         let dropped = mic_shared.capture_dropped.load(Ordering::Relaxed);
         if dropped > 0 {
             eprintln!("streamer: the microphone dropped {dropped} chunks");
@@ -237,37 +293,119 @@ impl<M: Microphone> Measurements<M> {
         result
     }
 
-    /// Round 1 (near-ultrasonic), and round 2 (audible) only after a "not found" round 1.
-    async fn rounds(
+    /// Repeats attempts until two accepted ones in a row agree (their mean is the delay), an
+    /// attempt finds nothing on a connection old enough to have a settled speaker, or the
+    /// time limit ends the measurement.
+    async fn attempts(
         &self,
         mic: &mut MicInput,
-        random: &mut XorShift64,
+        limits: Limits,
         cancel: &mut watch::Receiver<bool>,
         on_progress: &(impl Fn(MeasureProgress) + Sync),
     ) -> Result<MeasureOutcome, MeasureError> {
+        let started = Instant::now();
+        let mut random = XorShift64::seeded();
+        let mut round = 0u8;
+        let mut last: Option<(f64, f64, Band)> = None;
+        loop {
+            let attempt = self
+                .attempt(mic, &mut random, &mut round, cancel, on_progress)
+                .await?;
+            let failure = match attempt {
+                Attempt::Accepted {
+                    delay_ms,
+                    spread_ms,
+                    band,
+                } => {
+                    if let Some((last_delay, last_spread, last_band)) = last
+                        && last_band == band
+                        && (delay_ms - last_delay).abs() <= STABLE_MS
+                    {
+                        let mean = (delay_ms + last_delay) / 2.0;
+                        return Ok(MeasureOutcome::Done {
+                            output_ms: self.output_ms(),
+                            delay_ms: mean,
+                            spread_ms: spread_ms
+                                .max(last_spread)
+                                .max((delay_ms - last_delay).abs()),
+                            band,
+                            nudge_ms: mean.round(),
+                        });
+                    }
+                    last = Some((delay_ms, spread_ms, band));
+                    MeasureError::Spread
+                }
+                Attempt::Spread => {
+                    last = None;
+                    MeasureError::Spread
+                }
+                Attempt::NotFound => {
+                    if self.created.elapsed() >= limits.settle_window {
+                        return Err(MeasureError::NotFound);
+                    }
+                    last = None;
+                    MeasureError::NotFound
+                }
+            };
+            if started.elapsed() >= limits.time_limit {
+                eprintln!(
+                    "streamer: the delay measurement found no stable delay in {} s",
+                    limits.time_limit.as_secs()
+                );
+                return Err(failure);
+            }
+        }
+    }
+
+    /// The output delay that PipeWire reports now, in ms: the output plays every sound this
+    /// much early already, and a measured delay is what is left.
+    fn output_ms(&self) -> f64 {
+        f64::from_bits(self.shared.render_ahead_ms.load(Ordering::Relaxed))
+    }
+
+    /// Round 1 (near-ultrasonic), and round 2 (audible) only after a "not found" round 1.
+    async fn attempt(
+        &self,
+        mic: &mut MicInput,
+        random: &mut XorShift64,
+        round: &mut u8,
+        cancel: &mut watch::Receiver<bool>,
+        on_progress: &(impl Fn(MeasureProgress) + Sync),
+    ) -> Result<Attempt, MeasureError> {
         for band in ROUNDS {
-            match self.round(band, mic, random, cancel, on_progress).await? {
+            *round = round.saturating_add(1);
+            match self
+                .round(*round, band, mic, random, cancel, on_progress)
+                .await?
+            {
                 RoundResult::Accepted {
                     delay_ms,
                     spread_ms,
                     found,
                     ..
                 } => {
+                    let known_ms = self.output_ms();
                     eprintln!(
                         "streamer: the {band:?} round found {found} of {SWEEP_COUNT} sweeps: \
-                         delay {delay_ms:.2} ms, spread {spread_ms:.2} ms"
+                         delay {delay_ms:.2} ms on top of the {known_ms:.1} ms of the output, \
+                         spread {spread_ms:.2} ms"
                     );
-                    return Ok(MeasureOutcome::Done {
+                    return Ok(Attempt::Accepted {
                         delay_ms,
                         spread_ms,
                         band,
-                        nudge_ms: delay_ms.round(),
                     });
                 }
                 RoundResult::Rejected {
                     reason: Rejection::Spread,
-                    ..
-                } => return Err(MeasureError::Spread),
+                    found,
+                } => {
+                    eprintln!(
+                        "streamer: the {band:?} round found {found} of {SWEEP_COUNT} sweeps, \
+                         more than the allowed spread apart"
+                    );
+                    return Ok(Attempt::Spread);
+                }
                 RoundResult::Rejected {
                     reason: Rejection::NotFound,
                     found,
@@ -276,12 +414,13 @@ impl<M: Microphone> Measurements<M> {
                 }
             }
         }
-        Err(MeasureError::NotFound)
+        Ok(Attempt::NotFound)
     }
 
     /// Plays one round, records it and detects the delay.
     async fn round(
         &self,
+        number: u8,
         band: Band,
         mic: &mut MicInput,
         random: &mut XorShift64,
@@ -302,6 +441,7 @@ impl<M: Microphone> Measurements<M> {
 
         let report = |played: usize| {
             on_progress(MeasureProgress {
+                round: number,
                 band,
                 played: played as u8,
                 of: SWEEP_COUNT as u8,
@@ -436,6 +576,28 @@ impl MicInput {
         Ok(())
     }
 
+    /// Throws the microphone's audio away for `wait`: the pop of a microphone that opens.
+    async fn settle(
+        &mut self,
+        wait: Duration,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), MeasureError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            while self.rx.pop().is_ok() {}
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let nap = left.min(Duration::from_nanos(DRAIN_INTERVAL_NS as u64));
+            tokio::select! {
+                () = tokio::time::sleep(nap) => {}
+                () = cancelled(cancel) => return Err(MeasureError::Cancelled),
+                Some(event) = self.events.recv() => return Err(microphone_failed(event)),
+            }
+        }
+    }
+
     /// Moves the waiting chunks into `recording`; chunks that ended before `from_ns` (an
     /// earlier round) are dropped.
     fn drain(&mut self, recording: &mut MicRecording, from_ns: i64) {
@@ -505,7 +667,7 @@ impl XorShift64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicI64};
 
     use super::*;
     use crate::audio::CHUNK_MAX_FRAMES;
@@ -517,8 +679,9 @@ mod tests {
     /// The microphone ring, once the test has it.
     type MicSlot = Arc<Mutex<Option<rtrb::Producer<CapturedChunk>>>>;
 
-    /// A measurement ends within this time: two rounds of about 5 s and their detection.
-    const MEASURE_WAIT: Duration = Duration::from_secs(30);
+    /// A measurement of these tests ends within this time: up to five rounds of about 5 s and
+    /// their detection.
+    const MEASURE_WAIT: Duration = Duration::from_secs(45);
     /// The speaker renders each part this long before it is heard.
     const RENDER_AHEAD_NS: i64 = 10_000_000;
 
@@ -529,9 +692,19 @@ mod tests {
     /// Plays the output part after part in real time and lets the microphone hear it
     /// `delay_ns` after each part is heard. Without an output the microphone hears silence.
     fn speaker(
-        mut output: Option<(Mixer, Arc<PlayoutShared>)>,
+        output: Option<(Mixer, Arc<PlayoutShared>)>,
         mic: MicSlot,
         delay_ns: i64,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<Option<Mixer>> {
+        speaker_with(output, mic, Arc::new(AtomicI64::new(delay_ns)), stop)
+    }
+
+    /// [`speaker`] with a delay that the test can change while it plays.
+    fn speaker_with(
+        mut output: Option<(Mixer, Arc<PlayoutShared>)>,
+        mic: MicSlot,
+        delay_ns: Arc<AtomicI64>,
         stop: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<Option<Mixer>> {
         std::thread::spawn(move || {
@@ -549,7 +722,7 @@ mod tests {
                 }
                 if let Some(tx) = mic.lock().unwrap().as_mut() {
                     let _ = tx.push(CapturedChunk {
-                        mono_ns_first_frame: heard_ns + delay_ns,
+                        mono_ns_first_frame: heard_ns + delay_ns.load(Ordering::Relaxed),
                         frames: CHUNK_MAX_FRAMES,
                         samples: out,
                         lost_frames: 0,
@@ -661,19 +834,21 @@ mod tests {
     fn outcomes_serialize_for_the_window() {
         // The window's TypeScript reads these shapes.
         let progress = MeasureProgress {
+            round: 2,
             band: Band::NearUltrasonic,
             played: 3,
             of: 8,
         };
         assert_eq!(
             serde_json::to_value(progress).unwrap(),
-            serde_json::json!({ "band": "near-ultrasonic", "played": 3, "of": 8 })
+            serde_json::json!({ "round": 2, "band": "near-ultrasonic", "played": 3, "of": 8 })
         );
         let done = MeasureOutcome::Done {
             delay_ms: 151.4,
             spread_ms: 0.5,
             band: Band::Audible,
             nudge_ms: 151.0,
+            output_ms: 21.5,
         };
         assert_eq!(
             serde_json::to_value(done).unwrap(),
@@ -683,6 +858,7 @@ mod tests {
                 "spreadMs": 0.5,
                 "band": "audible",
                 "nudgeMs": 151.0,
+                "outputMs": 21.5,
             })
         );
         let errors = [
@@ -704,7 +880,7 @@ mod tests {
     #[tokio::test]
     async fn a_measurement_finds_a_known_delay() {
         // The speaker is heard 150 ms after the output renders it: the measurement must find
-        // that delay from the sweeps it plays through the real mixer.
+        // that delay from the sweeps it plays through the real mixer, in two rounds that agree.
         let (handle, backend, _cache) = joined("measure-known").await;
         let (mixer, shared) = take_mixer(&backend);
         let mic: MicSlot = Arc::default();
@@ -737,8 +913,8 @@ mod tests {
         assert_eq!(band, Band::NearUltrasonic);
         let last = *progress.lock().unwrap().last().expect("progress");
         assert_eq!(
-            (last.band, last.played, last.of),
-            (Band::NearUltrasonic, 8, 8)
+            (last.round, last.band, last.played, last.of),
+            (2, Band::NearUltrasonic, 8, 8)
         );
         assert_eq!(
             backend.calls(),
@@ -755,9 +931,14 @@ mod tests {
 
     #[tokio::test]
     async fn silence_fails_with_not_found_after_two_rounds() {
-        // A microphone that hears nothing (volume down): the audible round runs after the
-        // near-ultrasonic one, and then the measurement gives up.
+        // A microphone that hears nothing (volume down) on a connection that is old enough
+        // for a settled speaker: the audible round runs after the near-ultrasonic one, and
+        // then the measurement gives up.
         let (handle, backend, _cache) = joined("measure-silence").await;
+        handle.set_measure_limits(Limits {
+            settle_window: Duration::ZERO,
+            ..Limits::default()
+        });
         let shared = backend.output_track().expect("the output is open").0;
         let mic: MicSlot = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
@@ -772,6 +953,7 @@ mod tests {
 
         assert_eq!(failed(&result), Some(MeasureError::NotFound), "{result:?}");
         let progress = progress.lock().unwrap().clone();
+        assert_eq!(progress.iter().map(|p| p.round).max(), Some(2));
         for band in [Band::NearUltrasonic, Band::Audible] {
             let most = progress
                 .iter()
@@ -790,6 +972,93 @@ mod tests {
             ["open_output", "open_microphone", "close_microphone"]
         );
         assert!(!muted(&shared));
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn silence_on_a_young_connection_is_measured_again_until_the_time_limit() {
+        // A speaker that has just started can be unheard for a round or two, so "not found"
+        // does not end the measurement at once.
+        let (handle, backend, _cache) = joined("measure-young").await;
+        handle.set_measure_limits(Limits {
+            mic_settle: Duration::ZERO,
+            time_limit: Duration::from_secs(13),
+            ..Limits::default()
+        });
+        let mic: MicSlot = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let heard = speaker(None, mic.clone(), 0, stop.clone());
+        let (progress, on_progress) = recorder();
+        let measuring = handle.measure_delay(on_progress);
+        let io = opened_mic(&backend).await;
+        *mic.lock().unwrap() = Some(io.capture_tx);
+        let result = outcome(measuring).await;
+        stop.store(true, Ordering::Relaxed);
+        heard.join().unwrap();
+
+        assert_eq!(failed(&result), Some(MeasureError::NotFound), "{result:?}");
+        // Two attempts of two rounds: the first one ends before the limit of 13 s (two rounds
+        // take 10.6 s at most), the second one after it (four rounds take 15.6 s at least).
+        let rounds: Vec<(u8, Band)> = progress
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.played == 8)
+            .map(|p| (p.round, p.band))
+            .collect();
+        assert_eq!(
+            rounds,
+            [
+                (1, Band::NearUltrasonic),
+                (2, Band::Audible),
+                (3, Band::NearUltrasonic),
+                (4, Band::Audible)
+            ]
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_delay_that_still_changes_is_measured_until_two_rounds_agree() {
+        // A Bluetooth speaker that settles: round 1 hears 150 ms, the later rounds 155 ms.
+        // One round alone would give 150 ms.
+        let (handle, backend, _cache) = joined("measure-settling").await;
+        handle.set_measure_limits(Limits {
+            mic_settle: Duration::ZERO,
+            ..Limits::default()
+        });
+        let (mixer, shared) = take_mixer(&backend);
+        let mic: MicSlot = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let delay_ns = Arc::new(AtomicI64::new(150_000_000));
+        let played = speaker_with(
+            Some((mixer, shared)),
+            mic.clone(),
+            delay_ns.clone(),
+            stop.clone(),
+        );
+        let (progress, on_progress) = recorder();
+        let measuring = handle.measure_delay(move |p| {
+            if p.round >= 2 {
+                delay_ns.store(155_000_000, Ordering::Relaxed);
+            }
+            on_progress(p);
+        });
+        let io = opened_mic(&backend).await;
+        *mic.lock().unwrap() = Some(io.capture_tx);
+        let result = outcome(measuring).await;
+        stop.store(true, Ordering::Relaxed);
+        played.join().unwrap();
+
+        let MeasureOutcome::Done {
+            delay_ms, nudge_ms, ..
+        } = result
+        else {
+            panic!("the delay is found: {result:?}");
+        };
+        assert!((delay_ms - 155.0).abs() < 0.5, "delay {delay_ms} ms");
+        assert_eq!(nudge_ms, 155.0);
+        assert_eq!(progress.lock().unwrap().last().map(|p| p.round), Some(3));
         handle.shutdown().await;
     }
 

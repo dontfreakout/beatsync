@@ -70,6 +70,8 @@ export interface MeasureReply {
   outcome: MeasureOutcome;
   /** The saved settings after a `done` outcome. */
   settings: Settings | null;
+  /** After a measurement that heard too little: other programs with sound open, which can disturb it. */
+  otherApps: string[];
 }
 
 /** Measures the speaker delay and sets the nudge. Rejects with the backend error (e.g. not in a room). */

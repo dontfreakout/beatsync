@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import { cancelMeasureDelay, errorText, measureDelay } from "@/api";
-import { type MeasureBand, type MeasureProgress, measureErrorText, measureLabel, resultText } from "@/lib/measure";
+import {
+  type MeasureBand,
+  type MeasureProgress,
+  measureErrorText,
+  measureLabel,
+  otherAppsText,
+  resultText,
+} from "@/lib/measure";
 import { cn } from "@/lib/utils";
 import { useSessionStore } from "@/store/session";
 
@@ -10,6 +17,8 @@ const DISTANCE_HINT = "Keep the speaker within about 1 m of the computer.";
 interface Message {
   tone: "result" | "error";
   line: string;
+  /** A second line: the programs that can disturb a measurement. */
+  detail?: string | null;
   band: MeasureBand | null;
   /** The nudge a measurement set; the result is hidden once the nudge changes. */
   nudgeMs?: number;
@@ -59,7 +68,7 @@ export function MeasureDelayButton() {
         };
       } else {
         const line = measureErrorText(reply.outcome.error);
-        next = line ? { tone: "error", line, band: null } : null;
+        next = line ? { tone: "error", line, detail: otherAppsText(reply.otherApps), band: null } : null;
       }
     } catch (error) {
       next = { tone: "error", line: errorText(error), band: null };
@@ -84,15 +93,18 @@ export function MeasureDelayButton() {
         onClick={() => void run()}
       >
         <span aria-hidden="true" className={cn("size-2 rounded-full bg-blue-500", running && "animate-pulse")} />
-        {running ? measureLabel(progress ?? { band: "audible", played: 0, of: 8 }) : measureLabel(null)}
+        {running ? measureLabel(progress ?? { round: 1, band: "audible", played: 0, of: 8 }) : measureLabel(null)}
       </button>
-      <div role="status" aria-live="polite" className="px-1 font-mono text-[10px]">
+      {/* As wide as the bar's side column at the default window width: longer lines wrap, so
+          they do not run over the player. */}
+      <div role="status" aria-live="polite" className="max-w-56 px-1 font-mono text-[10px]">
         {running ? (
           <p className="text-neutral-500">{DISTANCE_HINT}</p>
         ) : (
           visible && (
             <>
               <p className={visible.tone === "error" ? "text-red-500/70" : "text-neutral-400"}>{visible.line}</p>
+              {visible.detail && <p className="text-neutral-500">{visible.detail}</p>}
               {visible.band && <p className="text-neutral-600">{visible.band}</p>}
             </>
           )

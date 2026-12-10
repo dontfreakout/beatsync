@@ -377,7 +377,9 @@ impl StreamerHandle {
     }
 
     /// Measures the delay of this PC's speakers: mutes the room, plays sweep rounds and
-    /// records them with a microphone (spec: speaker delay measurement). The future owns no
+    /// records them with a microphone (spec: speaker delay measurement). It repeats rounds
+    /// until two in a row agree, so it takes about 10 s on a settled speaker and up to about
+    /// 100 s on one that has just started. The future owns no
     /// borrow of the handle, and the measurement goes on when it is dropped. `Busy` while one
     /// runs. The handle does not change the nudge: the caller saves `nudge_ms` and sets it.
     pub fn measure_delay(
@@ -394,6 +396,14 @@ impl StreamerHandle {
                 },
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_measure_limits(&self, limits: crate::delay::measure::Limits) {
+        self.measurements
+            .as_ref()
+            .expect("a connection")
+            .set_limits(limits);
     }
 
     /// Cancels the running measurement; it answers `Cancelled`. Does nothing when none runs.
