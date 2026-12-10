@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import { useGlobalStore } from "@/store/global";
 import { Minus, Plus, Timer } from "lucide-react";
 import { useState } from "react";
+import { MeasureDelayButton } from "./MeasureDelayButton";
 import { MetronomeButton } from "./Metronome";
 
 const STEP_OPTIONS = [10, 50, 100] as const;
@@ -59,6 +60,10 @@ export const MobileNudgeControl = () => {
           >
             <Plus className="h-4 w-4" />
           </button>
+        </div>
+
+        <div className="mt-3">
+          <MeasureDelayButton layout="mobile" />
         </div>
 
         <div className="mt-3">
