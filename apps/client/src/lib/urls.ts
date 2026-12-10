@@ -2,7 +2,10 @@
  * Resolves API and WS base URLs.
  *
  * If NEXT_PUBLIC_API_URL / NEXT_PUBLIC_WS_URL are set, uses those (explicit mode).
- * Otherwise, derives from window.location (same-origin mode, for Caddy reverse proxy).
+ * Otherwise, derives from window.location:
+ * - NEXT_PUBLIC_SERVER_PORT set: same hostname and protocol as the page, that port (same-host mode,
+ *   for a machine reachable under several hostnames, each with the server next to the client).
+ * - Not set: same origin as the page (same-origin mode, for Caddy reverse proxy).
  */
 
 let cached: { apiUrl: string; wsUrl: string } | null = null;
@@ -12,11 +15,13 @@ function resolve(): { apiUrl: string; wsUrl: string } {
 
   const envApi = process.env.NEXT_PUBLIC_API_URL;
   const envWs = process.env.NEXT_PUBLIC_WS_URL;
+  const envServerPort = process.env.NEXT_PUBLIC_SERVER_PORT;
 
   if (envApi && envWs) {
     cached = { apiUrl: envApi, wsUrl: envWs };
   } else if (typeof window !== "undefined") {
-    const { protocol, host } = window.location;
+    const { protocol, hostname } = window.location;
+    const host = envServerPort ? `${hostname}:${envServerPort}` : window.location.host;
     const isSecure = protocol === "https:";
     cached = {
       apiUrl: `${protocol}//${host}`,
