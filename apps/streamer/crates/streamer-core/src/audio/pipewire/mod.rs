@@ -1617,7 +1617,9 @@ mod tests {
     /// enforces the microphone's stamp rule ([`microphone::source_buffer_starts`]), because a
     /// rule that is one cycle wrong moves both delays by one quantum (20 ms at `-l 20`), which
     /// the difference cancels. Measured on PipeWire 1.0.5 and 1.6.11: the loopback reports no
-    /// latency, and each delay is its `-d` value within 0.01 ms.
+    /// latency, and each delay is its `-d` value within 0.01 ms. A source that reports a
+    /// latency (an ALSA microphone) takes the other branch of the rule
+    /// ([`microphone::source_newest_start_ns`]); only a real device shows that one.
     #[test]
     #[ignore = "needs a live PipeWire session"]
     fn measurement_sees_a_loopback_delay() {

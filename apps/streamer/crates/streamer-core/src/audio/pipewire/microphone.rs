@@ -14,7 +14,7 @@ use pw::spa::utils::Direction;
 use pw::stream::{Stream, StreamState};
 
 use super::OWN_APP_NAME;
-use super::capture::{MAX_HELD, capture_end_ns, emit_chunks, push_chunk, valid_bytes};
+use super::capture::{MAX_HELD, emit_chunks, push_chunk, valid_bytes};
 use super::media::{self, LATENCY, MediaStream, STRIDE, StreamSpec, Timing, frames_to_ns};
 use crate::audio::{CHUNK_MAX_FRAMES, CapturedChunk, PlayoutShared};
 
@@ -85,19 +85,34 @@ pub(super) fn connect_microphone(
     media::connect(core, spec, state, process, on_state)
 }
 
-/// Start times of the buffers taken in one callback, oldest first, for any buffer size.
+/// CLOCK_MONOTONIC ns of the first frame of the newest buffer that a source delivers in the
+/// cycle `t`.
 ///
-/// A source fills its output at the start of its cycle, and the capture stream reads it in
-/// the same cycle. So the newest buffer holds the frames up to the cycle position and ends
-/// at `end_ns` (`now − delay − buffered`, see [`capture_end_ns`]); each earlier buffer ends
-/// where the next one starts. The sink-monitor rule has one more cycle of lateness (a
-/// follower reads a driver's output one cycle late); it does not apply to a source. The
-/// loopback test of the measurement confirms this rule.
-pub(super) fn source_buffer_starts(end_ns: i64, frames: &[usize], starts: &mut [i64]) {
-    let mut back: usize = frames.iter().sum();
+/// `pw_time.delay` and the frames in the resampler are the age of that frame when the source
+/// reports its latency. An ALSA source reports one quantum and its codec delay (device test,
+/// 2026-12-10: a delay of 288, 544, 1056 and 2080 ticks for buffers of 256, 512, 1024 and
+/// 2048 frames). With this rule the measured delay of a wired output was 3.0 to 3.3 ms for
+/// all four sizes; with "the buffer ends at `now − delay`" it was one buffer lower each time
+/// (−2 to −39 ms). A virtual source reports no latency (the loopback test of the measurement
+/// uses one), but its frames cannot be newer than the cycle, so the first frame is at least
+/// one buffer old.
+pub(super) fn source_newest_start_ns(t: &Timing, newest_frames: usize) -> i64 {
+    let reported = t.delay as f64 * t.tick_ns() + frames_to_ns(t.buffered);
+    let age = reported.max(frames_to_ns(newest_frames as u64));
+    t.now_ns - age.round() as i64
+}
+
+/// Start times of the buffers taken in one callback, oldest first, for any buffer size: the
+/// newest buffer starts at `newest_start_ns` ([`source_newest_start_ns`]), and each earlier
+/// buffer ends where the next one starts.
+pub(super) fn source_buffer_starts(newest_start_ns: i64, frames: &[usize], starts: &mut [i64]) {
+    let Some((_, earlier)) = frames.split_last() else {
+        return;
+    };
+    let mut back: usize = earlier.iter().sum();
     for (start, &n) in starts.iter_mut().zip(frames) {
-        *start = end_ns - frames_to_ns(back as u64).round() as i64;
-        back -= n;
+        *start = newest_start_ns - frames_to_ns(back as u64).round() as i64;
+        back = back.saturating_sub(n);
     }
 }
 
@@ -131,7 +146,7 @@ fn process(stream: &Stream, st: &mut MicrophoneState) {
     };
     let mut starts = [0_i64; MAX_HELD];
     source_buffer_starts(
-        capture_end_ns(&timing),
+        source_newest_start_ns(&timing, frames[count.saturating_sub(1)]),
         &frames[..count],
         &mut starts[..count],
     );
@@ -168,15 +183,45 @@ mod tests {
     }
 
     #[test]
-    fn source_buffers_end_at_the_cycle_position_and_follow_each_other() {
-        // Unlike the sink monitor, a source's newest buffer ends at `end_ns` itself.
+    fn source_buffers_follow_each_other_up_to_the_newest_one() {
         let t = 1_000_000_000;
         let ns = |frames: u64| frames_to_ns(frames).round() as i64;
         let mut one = [0];
         source_buffer_starts(t, &[512], &mut one);
-        assert_eq!(one, [t - ns(512)]);
+        assert_eq!(one, [t]);
         let mut starts = [0; 3];
         source_buffer_starts(t, &[512, 256, 1024], &mut starts);
-        assert_eq!(starts, [t - ns(1792), t - ns(1280), t - ns(1024)]);
+        assert_eq!(starts, [t - ns(768), t - ns(256), t]);
+    }
+
+    #[test]
+    fn the_first_frame_is_as_old_as_the_source_reports_and_at_least_one_buffer() {
+        let ns = |frames: u64| frames_to_ns(frames).round() as i64;
+        let timing = |delay| Timing {
+            now_ns: 5_000_000_000,
+            rate_num: 1,
+            rate_denom: 48_000,
+            delay,
+            buffered: 0,
+        };
+        // An ALSA source: one quantum and 32 frames of codec delay.
+        assert_eq!(
+            source_newest_start_ns(&timing(544), 512),
+            5_000_000_000 - ns(544)
+        );
+        // A virtual source that reports no latency.
+        assert_eq!(
+            source_newest_start_ns(&timing(0), 512),
+            5_000_000_000 - ns(512)
+        );
+        // The frames in the resampler are older still.
+        let resampled = Timing {
+            buffered: 40,
+            ..timing(544)
+        };
+        assert_eq!(
+            source_newest_start_ns(&resampled, 512),
+            5_000_000_000 - ns(584)
+        );
     }
 }
