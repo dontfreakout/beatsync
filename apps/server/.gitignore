@@ -23,6 +23,8 @@
 # misc
 .DS_Store
 *.pem
+# local TLS certificate directory (usually a symlink, see src/utils/tls.ts)
+/certs
 
 # debug
 npm-debug.log*

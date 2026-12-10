@@ -11,12 +11,17 @@ import { handleGetPresignedURL, handleUploadComplete } from "@/routes/upload";
 import { handleWebSocketUpgrade } from "@/routes/websocket";
 import { handleClose, handleMessage, handleOpen } from "@/routes/websocketHandlers";
 import { corsHeaders, errorResponse } from "@/utils/responses";
+import { loadTlsOptions } from "@/utils/tls";
 import type { WSData } from "@/utils/websocket";
+
+// HTTPS/WSS when certificate files are present (see loadTlsOptions), plain HTTP otherwise
+const tls = loadTlsOptions();
 
 // Bun.serve with WebSocket support
 const server = Bun.serve<WSData>({
   hostname: "0.0.0.0",
   port: Number(process.env.PORT ?? 8080),
+  tls,
   async fetch(req, server) {
     const start = performance.now();
     const url = new URL(req.url);
@@ -116,7 +121,11 @@ const server = Bun.serve<WSData>({
   },
 });
 
-console.log(`HTTP listening on http://${server.hostname}:${server.port}`);
+console.log(
+  tls
+    ? `HTTPS listening on https://${server.hostname}:${server.port}`
+    : `HTTP listening on http://${server.hostname}:${server.port}`
+);
 
 if (IS_DEMO_MODE) {
   console.log(`🔑 Admin secret: ${ADMIN_SECRET}`);
